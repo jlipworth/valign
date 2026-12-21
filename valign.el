@@ -107,6 +107,9 @@
 (require 'cl-lib)
 (require 'pcase)
 
+(declare-function outline-next-heading "outline")
+(declare-function org-end-of-subtree "org" (&optional invisible-ok to-heading))
+
 (defgroup valign nil
   "Visually align text tables on GUI."
   :group 'text)
@@ -162,7 +165,7 @@ Mapping between CODE and position:
 
 Examples:
 
-    (ftable-box-char 'h charset) => \"─\"
+    (ftable-box-char \\='h charset) => \"─\"
     (ftable-box-char 2 charset)  => \"┬\""
   (let ((index (pcase code
                  ('h 10)
@@ -179,7 +182,7 @@ Examples:
 
 (defun valign--cell-alignment ()
   "Return how is current cell aligned.
-Return 'left if aligned left, 'right if aligned right.
+Return `left' if aligned left, `right' if aligned right.
 Assumes point is after the left bar (“|”).
 Doesn’t check if we are in a cell."
   (save-excursion
@@ -229,8 +232,7 @@ right bar."
            ;; `content-beg-strict' is the beginning of the content
            ;; excluding any white space. Same for `content-end-strict'.
            content-beg-strict content-end-strict)
-      (if (save-excursion (skip-chars-forward " ")
-                          (looking-at-p bar-char))
+      (if (valign--cell-empty-p bar-char)
           ;; Empty cell.
           (list cell-beg
                 (min (1+ cell-beg) cell-end)
@@ -260,12 +262,16 @@ right bar."
                 (1+ content-end-strict))
               cell-end)))))
 
-(defun valign--cell-empty-p ()
+(defun valign--cell-empty-p (&optional bar-char)
   "Return non-nil if cell is empty.
-Assumes point is after the left bar (“|”)."
+Assumes point is after the left bar (“|”).  BAR-CHAR is the
+separator character (\"|\")."
   (save-excursion
-    (and (skip-chars-forward " ")
-         (looking-at "|"))))
+    (skip-chars-forward " ")
+    (let ((bar (or bar-char "|")))
+      (if (= (length bar) 1)
+          (eq (char-after) (aref bar 0))
+        (looking-at-p (regexp-quote bar))))))
 
 (defun valign--cell-content-width (&optional bar-char)
   "Return the pixel width of the cell at point.
@@ -295,7 +301,7 @@ a cell.  BAR-CHAR is the bar character (“|”)."
   "Return the pixel width of the cell at point.
 If the cell is empty, return 0.  Otherwise return cell content’s
 width.  BAR-CHAR is the bar character (“|”)."
-  (if (valign--cell-empty-p) 0
+  (if (valign--cell-empty-p bar-char) 0
     (valign--cell-content-width bar-char)))
 
 ;; We used to use a custom functions that calculates the pixel text
@@ -435,8 +441,8 @@ need to specify CHARSET."
       (append max-widths nil))))
 
 (cl-defmethod valign--calculate-alignment ((type (eql markdown)) limit)
-  "Return a list of alignments ('left or 'right) for each column.
-TYPE must be 'markdown.  Start at point, stop at LIMIT."
+  "Return a list of alignments (`left' or `right') for each column.
+TYPE must be `markdown'.  Start at point, stop at LIMIT."
   (ignore type)
   (let (row-idx column-idx col-count alignments)
     (ignore row-idx)
@@ -463,8 +469,8 @@ TYPE must be 'markdown.  Start at point, stop at LIMIT."
     alignments))
 
 (cl-defmethod valign--calculate-alignment ((type (eql org)) limit)
-  "Return a list of alignments ('left or 'right) for each column.
-TYPE must be 'org.  Start at point, stop at LIMIT."
+  "Return a list of alignments (`left' or `right') for each column.
+TYPE must be `org'.  Start at point, stop at LIMIT."
   ;; Why can’t infer the alignment on each cell by its space padding?
   ;; Because the widest cell of a column has one space on both side,
   ;; making it impossible to infer the alignment.
@@ -535,16 +541,31 @@ TYPE must be 'org.  Start at point, stop at LIMIT."
                     (setq found t))))
               found))))))
 
+(defun valign--face-has-org-block-p (face)
+  "Return non-nil if FACE specification references `org-block'."
+  (cond
+   ((eq face 'org-block) t)
+   ((not (consp face)) nil)
+   ((keywordp (car face))
+    (let ((inherit (plist-get face :inherit)))
+      (and inherit (valign--face-has-org-block-p inherit))))
+   (t
+    (let ((tail face)
+          found)
+      (while (and (consp tail) (not found))
+        (when (valign--face-has-org-block-p (car tail))
+          (setq found t))
+        (setq tail (cdr tail)))
+      found))))
+
 (defun valign--align-p ()
   "Return non-nil if we should align the table at point."
   (save-excursion
     (beginning-of-line)
-    (let ((face (get-text-property (point) 'face)))
-      ;; Don’t align tables in org blocks.
-      (not (and (consp face)
-                (or (memq 'org-block face)
-                    (equal (plist-get face :inherit)
-                           '(org-block))))))))
+    ;; Don’t align tables in org blocks.
+    (not (or (get-text-property (point) 'src-block)
+             (valign--face-has-org-block-p
+              (get-text-property (point) 'face))))))
 
 (defun valign--beginning-of-table ()
   "Go backward to the beginning of the table at point.
@@ -604,11 +625,11 @@ But only if `valign-fancy-bar' is non-nil."
 (defun valign--fancy-bar-cursor-fn (window prev-pos action)
   "Run when point enters or left a fancy bar.
 Because the bar is so thin, the cursor disappears in it.  We
-expands the bar so the cursor is visible.  'cursor-intangible
+expands the bar so the cursor is visible.  `cursor-intangible'
 doesn’t work because it prohibits you to put the cursor at BOL.
 
 WINDOW is just window, PREV-POS is the previous point of cursor
-before event, ACTION is either 'entered or 'left."
+before event, ACTION is either `entered' or `left'."
   (ignore window)
   (with-silent-modifications
     (let ((ov-list (overlays-at (pcase action
@@ -712,7 +733,7 @@ COLUMN-WIDTH-LIST is returned by `valign--calculate-cell-width'."
         (cl-incf col-idx)))))
 
 (defun valign--guess-table-type ()
-  "Return either 'org or 'markdown."
+  "Return either `org' or `markdown'."
   (cond ((derived-mode-p 'org-mode 'org-agenda-mode) 'org)
         ((derived-mode-p 'markdown-mode) 'markdown)
         ((string-match-p "org" (symbol-name major-mode)) 'org)
@@ -868,7 +889,7 @@ For an example cell:
  <--------6---------->
 
 COL-WIDTH     (6) Pixel width of the column
-ALIGNMENT         'left or 'right
+ALIGNMENT         `left' or `right'
 CELL-WIDTH    (5) Pixel width of the cell content
 CELL-BEG      (1) Beginning of the cell
 CONTENT-BEG   (2) Beginning of the cell content[1]
@@ -1175,12 +1196,12 @@ FLAG is the same as in ‘org-flag-region’."
                    #'valign--org-indent-advice)))
 
 (defun valign--maybe-clean-advice ()
-  "Remove advices if there is no buffer with valign-mode enabled.
-This runs in `kill-buffer-hook'."
-  (when (eq 1 (cl-count-if
-               (lambda (buf)
-                 (buffer-local-value 'valign-mode buf))
-               (buffer-list)))
+  "Remove advices if no other buffer has `valign-mode' enabled.
+This runs in `kill-buffer-hook' and when disabling `valign-mode'."
+  (unless (cl-some (lambda (buf)
+                     (and (not (eq buf (current-buffer)))
+                          (buffer-local-value 'valign-mode buf)))
+                   (buffer-list))
     (valign-remove-advice)))
 
 ;; When a Org file starts out folded, valign won’t get a chance to
@@ -1252,9 +1273,10 @@ STATE is a symbol indicating the new visibility state."
           (jit-lock-refontify))
       (remove-hook 'jit-lock-functions #'valign-region t)
       (remove-hook 'org-cycle-hook #'valign--org-cycle-refontify t)
+      (remove-hook 'org-indent-mode-hook #'valign--buffer-advice t)
       (remove-hook 'kill-buffer-hook #'valign--maybe-clean-advice t)
       (valign-reset-buffer)
-      (cursor-sensor-mode -1)
+      (when valign-fancy-bar (cursor-sensor-mode -1))
       (valign--maybe-clean-advice))))
 
 (provide 'valign)

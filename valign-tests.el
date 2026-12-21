@@ -19,7 +19,10 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'cursor-sensor)
 (require 'valign)
+
+(defvar org-indent-mode-hook)
 
 (defun valign-test--align (text)
   "Align TEXT with deterministic mocked geometry and count pixel calls.
@@ -122,6 +125,93 @@ This checks measurement selection, not real GUI font geometry."
           (should (equal (valign-region (point-min) (point-max))
                          (cons 'jit-lock-bounds (cons (point-min) (point-max)))))
           (should (= calls 2)))))))
+
+(ert-deftest valign-test-maybe-clean-advice-multi-buffer ()
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t)))
+    (let ((b1 (generate-new-buffer " *valign-b1*"))
+          (b2 (generate-new-buffer " *valign-b2*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer b1 (valign-mode 1))
+            (with-current-buffer b2 (valign-mode 1))
+            (should (advice-member-p #'valign--tab-advice 'org-cycle))
+            ;; Disable 1-of-2: advices must remain active for b2.
+            (with-current-buffer b1 (valign-mode -1))
+            (should (advice-member-p #'valign--tab-advice 'org-cycle))
+            ;; Disable 2-of-2: advices must now be removed.
+            (with-current-buffer b2 (valign-mode -1))
+            (should-not (advice-member-p #'valign--tab-advice 'org-cycle))
+            ;; Re-enable both and test kill-buffer-hook path.
+            (with-current-buffer b1 (valign-mode 1))
+            (with-current-buffer b2 (valign-mode 1))
+            (should (advice-member-p #'valign--tab-advice 'org-cycle))
+            ;; Kill 1-of-2: advices must remain active for b2.
+            (kill-buffer b1)
+            (setq b1 nil)
+            (should (advice-member-p #'valign--tab-advice 'org-cycle))
+            ;; Kill 2-of-2: advices must now be removed.
+            (kill-buffer b2)
+            (setq b2 nil)
+            (should-not (advice-member-p #'valign--tab-advice 'org-cycle)))
+        (when (buffer-live-p b1) (kill-buffer b1))
+        (when (buffer-live-p b2) (kill-buffer b2))
+        (valign-remove-advice)))))
+
+(ert-deftest valign-test-mode-disable-cleans-hooks-and-cursor-sensor ()
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t)))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((valign-fancy-bar nil))
+            (cursor-sensor-mode 1)
+            (valign-mode 1)
+            (should (memq #'valign--buffer-advice org-indent-mode-hook))
+            (valign-mode -1)
+            (should-not (memq #'valign--buffer-advice org-indent-mode-hook))
+            (should cursor-sensor-mode))
+          (let ((valign-fancy-bar t))
+            (cursor-sensor-mode -1)
+            (valign-mode 1)
+            (should cursor-sensor-mode)
+            (valign-mode -1)
+            (should-not cursor-sensor-mode)))
+      (valign-remove-advice))))
+
+(ert-deftest valign-test-align-p-blocks ()
+  (dolist (props '((src-block t)
+                   (face org-block)
+                   (face (org-block))
+                   (face (font-lock-keyword-face org-block))
+                   (face (:inherit org-block))
+                   (face (:inherit (org-block)))
+                   (face (:inherit (fixed-pitch org-block)))
+                   (face (:background "#000" :inherit (foo org-block bar)))
+                   (face (font-lock-string-face (:inherit (fixed-pitch org-block))))))
+    (with-temp-buffer
+      (insert "| a | b |\n")
+      (add-text-properties (point-min) (point-max) props)
+      (goto-char (point-min))
+      (should-not (valign--align-p))))
+  (dolist (props '(nil
+                   (face org-table)
+                   (face (org-table fixed-pitch))
+                   (face (:inherit (fixed-pitch)))
+                   (face ("red" . "blue"))))
+    (with-temp-buffer
+      (insert "| a | b |\n")
+      (when props
+        (add-text-properties (point-min) (point-max) props))
+      (goto-char (point-min))
+      (should (valign--align-p)))))
+
+(ert-deftest valign-test-cell-empty-p-bar-char ()
+  (with-temp-buffer
+    (insert "│      │text │\n")
+    (goto-char 2)
+    (should (valign--cell-empty-p "│"))
+    (should-not (valign--cell-empty-p "|"))
+    (should (= 0 (valign--cell-nonempty-width "│")))
+    (goto-char 9)
+    (should-not (valign--cell-empty-p "│"))))
 
 (provide 'valign-tests)
 ;;; valign-tests.el ends here
