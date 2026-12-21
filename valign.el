@@ -103,10 +103,9 @@
 ;;; Code:
 ;;
 
-(require 'cl-generic)
-(require 'cl-lib)
-(require 'pcase)
 (declare-function regexp-opt-charset "regexp-opt" (chars))
+(declare-function outline-next-heading "outline" ())
+(declare-function org-end-of-subtree "org" (&optional invisible-ok to-heading))
 
 (defgroup valign nil
   "Visually align text tables on GUI."
@@ -177,8 +176,8 @@ Mapping between CODE and position:
 
 Examples:
 
-    (ftable-box-char 'h charset) => \"─\"
-    (ftable-box-char 2 charset)  => \"┬\""
+    (valign-box-char (quote h) charset) => \"─\"
+    (valign-box-char 2 charset)         => \"┬\""
   (char-to-string (valign--box-char-code code charset)))
 
 (defvar valign--charset-cache nil
@@ -259,26 +258,6 @@ Derived from `valign-box-charset-alist'."
         entry))))
 
 ;;;; Auxilary
-
-(defun valign--cell-alignment ()
-  "Return how is current cell aligned.
-Return `left' if aligned left, `right' if aligned right.
-Assumes point is after the left bar (“|”).
-Doesn’t check if we are in a cell."
-  (let ((c2 (char-after (1+ (point)))))
-    (if (and (eq (char-after) ?\s) c2 (not (eq c2 ?\s)))
-        'left
-      (save-excursion
-        (if (not (search-forward "|" nil t))
-            (signal
-             'valign-parse-error
-             (list (format "Missing the right bar (|) around %s" (point))))
-          (let ((bar-pos (1- (point))))
-            (if (and (eq (char-before bar-pos) ?\s)
-                     (let ((c-prev (char-before (1- bar-pos))))
-                       (and c-prev (not (eq c-prev ?\s)))))
-                'right
-              'left)))))))
 
 (defsubst valign--cell-content-bounds (cell-beg cell-end)
   "Return (CONTENT-BEG . CONTENT-END) for non-empty cell [CELL-BEG, CELL-END).
@@ -372,9 +351,8 @@ a cell.  BAR-CHAR is the bar character (“|”)."
   ;;      EMPTY     := <SPACE>+
   ;;      NON-EMPTY := <SPACE>+<NON-SPACE>+<SPACE>+
   ;;      DELIM     := | or +
-  (pcase-let* ((`(,_a ,beg ,end ,_b)
-                (valign--cell-content-config bar-char)))
-    (valign--pixel-width-from-to beg end)))
+  (let ((cfg (valign--cell-content-config bar-char)))
+    (valign--pixel-width-from-to (nth 1 cfg) (nth 2 cfg))))
 
 ;; Sometimes, because of Org's table alignment, empty cell is longer
 ;; than non-empty cell.  This usually happens with CJK text, because
@@ -438,74 +416,6 @@ cell.  We don’t distinguish between left and center aligned."
       (if (eq (char-after) ?:)
           'right
         'left))))
-
-(defmacro valign--do-row (row-idx-sym limit &rest body)
-  "Go to each row’s beginning and evaluate BODY.
-At each row, stop at the beginning of the line.  Start from point
-and stop at LIMIT.  ROW-IDX-SYM is bound to each row’s
-index (0-based)."
-  (declare (debug (sexp form &rest form))
-           (indent 2))
-  (let ((limit-sym (make-symbol "limit")))
-    `(let ((,limit-sym (min ,limit (point-max))))
-       (setq ,row-idx-sym 0)
-       (while (< (point) ,limit-sym)
-         (beginning-of-line)
-         ,@body
-         (forward-line)
-         (setq ,row-idx-sym (1+ ,row-idx-sym))))))
-
-(defmacro valign--do-column (column-idx-sym bar-char &rest body)
-  "Go to each column in the row and evaluate BODY.
-Start from point and stop at the end of the line.  Stop after the
-cell bar (“|”) in each iteration.  BAR-CHAR is \"|\" for the most
-case.  COLUMN-IDX-SYM is bound to the index of the
-column (0-based)."
-  (declare (debug (sexp &rest form))
-           (indent 2))
-  (let ((eol-sym (make-symbol "eol"))
-        (bar-sym (make-symbol "bar"))
-        (cell-beg-sym (make-symbol "cell-beg"))
-        (next-bar-sym (make-symbol "next-bar")))
-    `(let ((,eol-sym (line-end-position))
-           (,bar-sym ,bar-char)
-           ,cell-beg-sym ,next-bar-sym)
-       (setq ,column-idx-sym 0)
-       (beginning-of-line)
-       (when (search-forward ,bar-sym ,eol-sym t)
-         (setq ,cell-beg-sym (point))
-         (while (search-forward ,bar-sym ,eol-sym t)
-           (setq ,next-bar-sym (point))
-           (goto-char ,cell-beg-sym)
-           ,@body
-           (goto-char ,next-bar-sym)
-           (setq ,cell-beg-sym ,next-bar-sym
-                 ,column-idx-sym (1+ ,column-idx-sym)))))))
-
-(defun valign--transpose (matrix)
-  "Transpose MATRIX."
-  (cl-loop for col-idx from 0 to (1- (length (car matrix)))
-           collect
-           (cl-loop for row in matrix
-                    collect (nth col-idx row))))
-
-(defun valign---check-dimension (matrix)
-  "Check that the dimension of MATRIX is correct.
-Correct dimension means each row has the same number of columns.
-Return t if the dimension is correct, nil if not."
-  (let ((first-row-column-count (length (car matrix))))
-    (cl-loop for row in (cdr matrix)
-             if (not (eq first-row-column-count (length row)))
-             return nil
-             finally return t)))
-
-(defsubst valign--char-after-as-string (&optional pos)
-  "Return (char-after POS) as a string."
-  ;; (char-to-string (char-after)) doesn’t work because
-  ;; ‘char-to-string’ doesn’t accept nil. ‘if-let’ has some problems
-  ;; so I replaced it with ‘let’ and ‘if’ (See Bug #25 on GitHub).
-  (let ((ch (char-after pos)))
-    (if ch (char-to-string ch))))
 
 (defun valign--separator-line-p (&optional charset)
   "Return t if this line is a separator line.
@@ -893,12 +803,6 @@ PROPS contains properties and values."
     (while props
       (overlay-put ov (pop props) (pop props)))))
 
-(defun valign--put-text-prop (beg end &rest props)
-  "Put text property between BEG and END.
-PROPS contains properties and values."
-  (with-silent-modifications
-    (add-text-properties beg end (cons 'valign (cons t props)))))
-
 (defsubst valign--space (xpos)
   "Return a display property that aligns to XPOS."
   `(space :align-to (,xpos)))
@@ -913,23 +817,23 @@ But only if `valign-fancy-bar' is non-nil."
 (defun valign--fancy-bar-cursor-fn (window prev-pos action)
   "Run when point enters or left a fancy bar.
 Because the bar is so thin, the cursor disappears in it.  We
-expands the bar so the cursor is visible.  'cursor-intangible
+expands the bar so the cursor is visible.  `cursor-intangible'
 doesn’t work because it prohibits you to put the cursor at BOL.
 
 WINDOW is just window, PREV-POS is the previous point of cursor
-before event, ACTION is either 'entered or 'left."
+before event, ACTION is either `entered' or `left'."
   (ignore window)
   (with-silent-modifications
-    (let ((ov-list (overlays-at (pcase action
-                                  ('entered (point))
-                                  ('left prev-pos)))))
+    (let ((ov-list (overlays-at (cond ((eq action 'entered) (point))
+                                      ((eq action 'left) prev-pos)))))
       (dolist (ov ov-list)
         (when (overlay-get ov 'valign-bar)
           (overlay-put
-           ov 'display (pcase action
-                         ('entered (if (eq cursor-type 'bar)
-                                       '(space :width (3)) " "))
-                         ('left '(space :width (1))))))))))
+           ov 'display (cond ((eq action 'entered)
+                              (if (eq cursor-type 'bar)
+                                  '(space :width (3)) " "))
+                             ((eq action 'left)
+                              '(space :width (1))))))))))
 
 (defun valign--render-bar (point)
   "Make the character at POINT a full-height bar."
@@ -1050,7 +954,7 @@ pixel line-number width."
       (valign--signal-column-mismatch))))
 
 (defun valign--guess-table-type ()
-  "Return either 'org or 'markdown."
+  "Return either `org' or `markdown'."
   (cond ((derived-mode-p 'org-mode 'org-agenda-mode) 'org)
         ((derived-mode-p 'markdown-mode) 'markdown)
         ((string-match-p "org" (symbol-name major-mode)) 'org)
@@ -1322,18 +1226,6 @@ Optional TABLE-BEG, TABLE-END, and CHARSET specify precomputed values."
                           (+ column-start col-width char-width))))))))
         (forward-line)))))
 
-(defun valign--first-line-p (beg end)
-  "Return t if the point is in the first line between BEG and END."
-  (ignore end)
-  (save-excursion
-    (not (search-backward "\n" beg t))))
-
-(defun valign--last-line-p (beg end)
-  "Return t if the point is in the last line between BEG and END."
-  (ignore beg)
-  (save-excursion
-    (not (search-forward "\n" end t))))
-
 (defun valign--align-separator-row-full
     (column-width-list codeset charset char-width)
   "Align separator row for a full table (table.el table).
@@ -1532,17 +1424,20 @@ This runs in `kill-buffer-hook' and when disabling `valign-mode'."
 ;; like valign-initialized, and only refontify parts that aren’t
 ;; marked with this property. That could be a TODO.
 (defun valign--org-cycle-refontify (state)
-  "Refontify the visible part affected by `org-cycle`.
+  "Refontify the visible part affected by `org-cycle'.
 STATE is a symbol indicating the new visibility state."
   (when (bound-and-true-p valign-mode)
-    (pcase state
-      ('children (let ((start (point))
-		               (end (save-excursion (outline-next-heading) (point))))
-		           (jit-lock-refontify start end)))
-      ('subtree (let ((start (point))
-		              (end (save-excursion (org-end-of-subtree t t))))
-		          (jit-lock-refontify start end)))
-      ('all (jit-lock-refontify (point-min) (point-max))))))
+    (cond
+     ((eq state 'children)
+      (let ((start (point))
+            (end (save-excursion (outline-next-heading) (point))))
+        (jit-lock-refontify start end)))
+     ((eq state 'subtree)
+      (let ((start (point))
+            (end (save-excursion (org-end-of-subtree t t))))
+        (jit-lock-refontify start end)))
+     ((eq state 'all)
+      (jit-lock-refontify (point-min) (point-max))))))
 
 ;;; Userland
 
