@@ -262,20 +262,23 @@ Derived from `valign-box-charset-alist'."
 
 (defun valign--cell-alignment ()
   "Return how is current cell aligned.
-Return 'left if aligned left, 'right if aligned right.
+Return `left' if aligned left, `right' if aligned right.
 Assumes point is after the left bar (“|”).
 Doesn’t check if we are in a cell."
-  (save-excursion
-    (if (looking-at " [^ ]")
+  (let ((c2 (char-after (1+ (point)))))
+    (if (and (eq (char-after) ?\s) c2 (not (eq c2 ?\s)))
         'left
-      (if (not (search-forward "|" nil t))
-          (signal
-           'valign-parse-error
-           (list (format "Missing the right bar (|) around %s" (point))))
-        (if (looking-back
-             "[^ ] |" (max (- (point) 3) (point-min)))
-            'right
-          'left)))))
+      (save-excursion
+        (if (not (search-forward "|" nil t))
+            (signal
+             'valign-parse-error
+             (list (format "Missing the right bar (|) around %s" (point))))
+          (let ((bar-pos (1- (point))))
+            (if (and (eq (char-before bar-pos) ?\s)
+                     (let ((c-prev (char-before (1- bar-pos))))
+                       (and c-prev (not (eq c-prev ?\s)))))
+                'right
+              'left)))))))
 
 (defun valign--cell-content-config (&optional bar-char)
   "Return (CELL-BEG CONTENT-BEG CONTENT-END CELL-END).
@@ -302,53 +305,54 @@ right bar."
     (let* ((bar-char (or bar-char "|"))
            (cell-beg (point))
            (cell-end
-            (save-excursion
-              (unless (search-forward bar-char (line-end-position) t)
-                (signal 'valign-parse-error
-                        (list (format
-                               "Missing the right bar (|) around %d"
-                               (line-end-position)))))
-              (match-beginning 0)))
-           ;; `content-beg-strict' is the beginning of the content
-           ;; excluding any white space. Same for `content-end-strict'.
-           content-beg-strict content-end-strict)
-      (if (save-excursion (skip-chars-forward " ")
-                          (looking-at-p bar-char))
+            (if (search-forward bar-char (line-end-position) t)
+                (match-beginning 0)
+              (signal 'valign-parse-error
+                      (list (format
+                             "Missing the right bar (|) around %d"
+                             (line-end-position)))))))
+      (goto-char cell-beg)
+      (skip-chars-forward " " cell-end)
+      (if (= (point) cell-end)
           ;; Empty cell.
           (list cell-beg
                 (min (1+ cell-beg) cell-end)
                 (max (1- cell-end) cell-beg)
                 cell-end)
         ;; Non-empty cell.
-        (skip-chars-forward " ")
-        (setq content-beg-strict (point))
-        (goto-char cell-end)
-        (skip-chars-backward " ")
-        (setq content-end-strict (point))
-        (when (and (= content-beg-strict cell-beg)
-                   (= content-end-strict cell-end))
-          (signal 'valign-parse-error `("The cell should contain at least one space" ,(buffer-substring-no-properties (1- cell-beg) (1+ cell-end)))))
-        ;; Calculate delimiters. Basically, we try to preserve a white
-        ;; space on the either side of the content, i.e., include them
-        ;; in (BEG . END). Because if you are typing in a cell and
-        ;; type a space, you probably want valign to keep that space
-        ;; as cell content, rather than to consider it as part of the
-        ;; padding and add overlay over it.
-        (list cell-beg
-              (if (<= (- content-beg-strict cell-beg) 1)
-                  content-beg-strict
-                (1- content-beg-strict))
-              (if (<= (- cell-end content-end-strict) 1)
-                  content-end-strict
-                (1+ content-end-strict))
-              cell-end)))))
+        (let ((content-beg-strict (point))
+              content-end-strict)
+          (goto-char cell-end)
+          (skip-chars-backward " " content-beg-strict)
+          (setq content-end-strict (point))
+          (when (and (= content-beg-strict cell-beg)
+                     (= content-end-strict cell-end))
+            (signal 'valign-parse-error
+                    `("The cell should contain at least one space"
+                      ,(buffer-substring-no-properties
+                        (1- cell-beg) (1+ cell-end)))))
+          ;; Calculate delimiters. Basically, we try to preserve a white
+          ;; space on the either side of the content, i.e., include them
+          ;; in (BEG . END). Because if you are typing in a cell and
+          ;; type a space, you probably want valign to keep that space
+          ;; as cell content, rather than to consider it as part of the
+          ;; padding and add overlay over it.
+          (list cell-beg
+                (if (<= (- content-beg-strict cell-beg) 1)
+                    content-beg-strict
+                  (1- content-beg-strict))
+                (if (<= (- cell-end content-end-strict) 1)
+                    content-end-strict
+                  (1+ content-end-strict))
+                cell-end))))))
 
-(defun valign--cell-empty-p ()
+(defun valign--cell-empty-p (&optional bar-char)
   "Return non-nil if cell is empty.
-Assumes point is after the left bar (“|”)."
+Assumes point is after the left bar (“|”).
+Optional BAR-CHAR defaults to \"|\"."
   (save-excursion
-    (and (skip-chars-forward " ")
-         (looking-at "|"))))
+    (skip-chars-forward " ")
+    (eq (char-after) (if bar-char (aref bar-char 0) ?|))))
 
 (defun valign--cell-content-width (&optional bar-char)
   "Return the pixel width of the cell at point.
@@ -378,7 +382,7 @@ a cell.  BAR-CHAR is the bar character (“|”)."
   "Return the pixel width of the cell at point.
 If the cell is empty, return 0.  Otherwise return cell content’s
 width.  BAR-CHAR is the bar character (“|”)."
-  (if (valign--cell-empty-p) 0
+  (if (valign--cell-empty-p bar-char) 0
     (valign--cell-content-width bar-char)))
 
 ;; We used to use a custom functions that calculates the pixel text
@@ -386,26 +390,31 @@ width.  BAR-CHAR is the bar character (“|”)."
 ;; has some limitations, including not working right with face remapping.
 ;; With this function we can avoid some of them.  However we still can’t
 ;; get the true tab width, see comment in ‘valgn--tab-width’ for more.
-(defun valign--pixel-width-from-to (from to)
+(defun valign--pixel-width-from-to (from to &optional bol)
   "Return the width of the glyphs from FROM (inclusive) to TO (exclusive).
 The buffer has to be in a live window.  FROM has to be less than
 TO and they should be on the same line.  Valign display
-properties must be cleaned before using this."
-  (- (car (window-text-pixel-size
-           nil (line-beginning-position) to))
-     (+ (car (window-text-pixel-size
-              nil (line-beginning-position) from))
-        ;; HACK: You would expect (window-text-pixel-size WINDOW
-        ;; FROM TO) to return line-number-display-width when FROM
-        ;; equals to TO, but no, it returns 0.
-        (if (eq (line-beginning-position) from)
-            (line-number-display-width 'pixel)
-          0))))
+properties must be cleaned before using this.
+Optional BOL is the `line-beginning-position' of the line."
+  (if (eq from to)
+      0
+    (let ((bol (or bol (line-beginning-position))))
+      (- (car (window-text-pixel-size nil bol to))
+         (+ (car (window-text-pixel-size nil bol from))
+            ;; HACK: You would expect (window-text-pixel-size WINDOW
+            ;; FROM TO) to return line-number-display-width when FROM
+            ;; equals to TO, but no, it returns 0.
+            (if (eq bol from)
+                (line-number-display-width 'pixel)
+              0))))))
 
-(defun valign--pixel-x (point)
-  "Return the x pixel position of POINT."
-  (- (car (window-text-pixel-size nil (line-beginning-position) point))
-     (line-number-display-width 'pixel)))
+(defun valign--pixel-x (point &optional bol ln-width)
+  "Return the x pixel position of POINT.
+Optional BOL is `line-beginning-position' and LN-WIDTH is the
+cached pixel width of line numbers."
+  (- (car (window-text-pixel-size
+           nil (or bol (line-beginning-position)) point))
+     (or ln-width (line-number-display-width 'pixel))))
 
 (defun valign--separator-p (&optional point)
   "If the current cell is actually a separator.
@@ -432,13 +441,14 @@ and stop at LIMIT.  ROW-IDX-SYM is bound to each row’s
 index (0-based)."
   (declare (debug (sexp form &rest form))
            (indent 2))
-  `(progn
-     (setq ,row-idx-sym 0)
-     (while (< (point) (min ,limit (point-max)))
-       (beginning-of-line)
-       ,@body
-       (forward-line)
-       (cl-incf ,row-idx-sym))))
+  (let ((limit-sym (make-symbol "limit")))
+    `(let ((,limit-sym (min ,limit (point-max))))
+       (setq ,row-idx-sym 0)
+       (while (< (point) ,limit-sym)
+         (beginning-of-line)
+         ,@body
+         (forward-line)
+         (setq ,row-idx-sym (1+ ,row-idx-sym))))))
 
 (defmacro valign--do-column (column-idx-sym bar-char &rest body)
   "Go to each column in the row and evaluate BODY.
@@ -448,14 +458,24 @@ case.  COLUMN-IDX-SYM is bound to the index of the
 column (0-based)."
   (declare (debug (sexp &rest form))
            (indent 2))
-  `(progn
-     (setq ,column-idx-sym 0)
-     (beginning-of-line)
-     (while (search-forward ,bar-char (line-end-position) t)
-       ;; Unless we are after the last bar.
-       (unless (looking-at (format "[^%s]*\n" (regexp-quote ,bar-char)))
-         ,@body)
-       (cl-incf ,column-idx-sym))))
+  (let ((eol-sym (make-symbol "eol"))
+        (bar-sym (make-symbol "bar"))
+        (cell-beg-sym (make-symbol "cell-beg"))
+        (next-bar-sym (make-symbol "next-bar")))
+    `(let ((,eol-sym (line-end-position))
+           (,bar-sym ,bar-char)
+           ,cell-beg-sym ,next-bar-sym)
+       (setq ,column-idx-sym 0)
+       (beginning-of-line)
+       (when (search-forward ,bar-sym ,eol-sym t)
+         (setq ,cell-beg-sym (point))
+         (while (search-forward ,bar-sym ,eol-sym t)
+           (setq ,next-bar-sym (point))
+           (goto-char ,cell-beg-sym)
+           ,@body
+           (goto-char ,next-bar-sym)
+           (setq ,cell-beg-sym ,next-bar-sym
+                 ,column-idx-sym (1+ ,column-idx-sym)))))))
 
 (defun valign--transpose (matrix)
   "Transpose MATRIX."
@@ -678,9 +698,12 @@ before event, ACTION is either 'entered or 'left."
 (defun valign--render-bar (point)
   "Make the character at POINT a full-height bar."
   (with-silent-modifications
-    (put-text-property point (1+ point)
-                       'cursor-sensor-functions
-                       '(valign--fancy-bar-cursor-fn))
+    (let ((existing (get-text-property point 'cursor-sensor-functions)))
+      (unless (memq #'valign--fancy-bar-cursor-fn existing)
+        (put-text-property point (1+ point)
+                           'cursor-sensor-functions
+                           (cons #'valign--fancy-bar-cursor-fn
+                                 existing))))
     (valign--put-overlay point (1+ point)
                          'face '(:inverse-video t)
                          'display '(space :width (1))
@@ -688,26 +711,49 @@ before event, ACTION is either 'entered or 'left."
 
 (defun valign--clean-text-property (beg end)
   "Clean up the display text property between BEG and END."
-  (with-silent-modifications
-    (put-text-property beg end 'cursor-sensor-functions nil))
   ;; Remove overlays.
-  (let ((ov-list (overlays-in beg end)))
-    (dolist (ov ov-list)
-      (when (overlay-get ov 'valign)
-        (delete-overlay ov))))
+  (dolist (ov (overlays-in beg end))
+    (when (overlay-get ov 'valign)
+      (delete-overlay ov)))
   ;; Remove text properties.
-  (let ((p beg) tab-end (last-p -1))
-    (while (not (eq p last-p))
-      (when (plist-get (text-properties-at p) 'valign)
-        ;; We are at the beginning of a tab, now find the end.
-        (setq tab-end (next-single-char-property-change
-                       p 'valign nil end))
-        ;; Remove text property.
+  (when (< beg end)
+    (let ((csf-p (if (get-text-property beg 'cursor-sensor-functions)
+                     beg
+                   (next-single-property-change
+                    beg 'cursor-sensor-functions nil end)))
+          (p (if (get-text-property beg 'valign)
+                 beg
+               (next-single-property-change beg 'valign nil end))))
+      (when (or (< csf-p end) (< p end))
         (with-silent-modifications
-          (put-text-property p tab-end 'display nil)
-          (put-text-property p tab-end 'valign nil)))
-      (setq last-p p
-            p (next-single-char-property-change p 'valign nil end)))))
+          (while (< csf-p end)
+            (let ((csf-end (next-single-property-change
+                            csf-p 'cursor-sensor-functions nil end))
+                  (fns (get-text-property csf-p 'cursor-sensor-functions)))
+              (when (and (listp fns)
+                         (memq #'valign--fancy-bar-cursor-fn fns))
+                (let ((rest (remq #'valign--fancy-bar-cursor-fn fns)))
+                  (if rest
+                      (put-text-property csf-p csf-end
+                                         'cursor-sensor-functions rest)
+                    (remove-text-properties
+                     csf-p csf-end '(cursor-sensor-functions nil)))))
+              (setq csf-p (if (< csf-end end)
+                              (if (get-text-property
+                                   csf-end 'cursor-sensor-functions)
+                                  csf-end
+                                (next-single-property-change
+                                 csf-end 'cursor-sensor-functions nil end))
+                            end))))
+          (while (< p end)
+            (let ((tab-end (next-single-property-change p 'valign nil end)))
+              (remove-text-properties p tab-end '(display nil valign nil))
+              (setq p (if (< tab-end end)
+                          (if (get-text-property tab-end 'valign)
+                              tab-end
+                            (next-single-property-change
+                             tab-end 'valign nil end))
+                        end)))))))))
 
 (defun valign--glyph-width-of (string point)
   "Return the pixel width of STRING with font at POINT.
