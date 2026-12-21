@@ -106,6 +106,7 @@
 (require 'cl-generic)
 (require 'cl-lib)
 (require 'pcase)
+(declare-function regexp-opt-charset "regexp-opt" (chars))
 
 (defgroup valign nil
   "Visually align text tables on GUI."
@@ -146,6 +147,20 @@ A charset tells ftable how to parse the table.  I.e., what are the
 box drawing characters to use.  Don’t forget the first newline.
 NAME is the mnemonic for that charset.")
 
+(defconst valign--box-char-index-table
+  [nil 1 3 4 11 13 14 16 18 19 2 6 0 7]
+  "Index map from box-char code to offset in a charset string.")
+
+(defsubst valign--box-char-code (code charset)
+  "Return the character code for CODE in CHARSET."
+  (aref charset
+        (aref valign--box-char-index-table
+              (cond ((eq code 'h) 10)
+                    ((eq code 'v) 11)
+                    ((eq code 'n) 12)
+                    ((eq code 's) 13)
+                    (t code)))))
+
 (defun valign-box-char (code charset)
   "Return a specific box drawing character in CHARSET.
 
@@ -164,16 +179,84 @@ Examples:
 
     (ftable-box-char 'h charset) => \"─\"
     (ftable-box-char 2 charset)  => \"┬\""
-  (let ((index (pcase code
-                 ('h 10)
-                 ('v 11)
-                 ('n 12)
-                 ('s 13)
-                 (_ code))))
+  (char-to-string (valign--box-char-code code charset)))
 
-    (char-to-string
-     (aref charset ;        1 2 3 4  5  6  7  8  9  H V N S
-           (nth index '(nil 1 3 4 11 13 14 16 18 19 2 6 0 7))))))
+(defvar valign--charset-cache nil
+  "Cached lookup structures derived from `valign-box-charset-alist'.
+Stored as (ALIST-SNAPSHOT . [TABLE-REGEXP AT-TABLE-RULES UPPER-LEFT-ALIST]).")
+
+(defun valign--charset-cache-ensure ()
+  "Return cached [TABLE-REGEXP AT-TABLE-RULES UPPER-LEFT-ALIST].
+Derived from `valign-box-charset-alist'."
+  (if (and valign--charset-cache
+           (equal (car valign--charset-cache) valign-box-charset-alist))
+      (cdr valign--charset-cache)
+    (let ((rules nil)
+          (upper-left nil)
+          (branches (list "|")))
+      (dolist (elt valign-box-charset-alist)
+        (let* ((charset (cdr elt))
+               (c1 (valign--box-char-code 1 charset))
+               (v (valign--box-char-code 'v charset))
+               (h (valign--box-char-code 'h charset)))
+          (push (cons c1 charset) upper-left)
+          (unless (eq v ?|)
+            (let ((cell (assq v rules)))
+              (if cell
+                  (setcdr cell t)
+                (push (cons v t) rules))))
+          (dolist (spec `((,c1
+                           ,(valign--box-char-code 2 charset)
+                           ,(valign--box-char-code 3 charset)
+                           ,h)
+                          (,(valign--box-char-code 4 charset)
+                           ,(valign--box-char-code 5 charset)
+                           ,(valign--box-char-code 6 charset)
+                           ,h)
+                          (,(valign--box-char-code 7 charset)
+                           ,(valign--box-char-code 8 charset)
+                           ,(valign--box-char-code 9 charset)
+                           ,h)))
+            (let ((left (car spec))
+                  (c2s (cdr spec)))
+              (unless (eq left ?|)
+                (let ((cell (assq left rules)))
+                  (cond
+                   ((null cell)
+                    (let ((uniq nil))
+                      (dolist (c2 c2s)
+                        (unless (memq c2 uniq)
+                          (push c2 uniq)))
+                      (push (cons left uniq) rules)))
+                   ((not (eq (cdr cell) t))
+                    (let ((existing (cdr cell)))
+                      (dolist (c2 c2s)
+                        (unless (memq c2 existing)
+                          (push c2 existing)))
+                      (setcdr cell existing))))))))))
+      (setq rules (nreverse rules)
+            upper-left (nreverse upper-left))
+      (dolist (rule rules)
+        (let ((c1-re (regexp-quote (char-to-string (car rule))))
+              (allowed (cdr rule)))
+          (push (if (eq allowed t)
+                    c1-re
+                  (unless (fboundp 'regexp-opt-charset)
+                    (require 'regexp-opt))
+                  (concat c1-re (regexp-opt-charset allowed)))
+                branches)))
+      (let* ((table-re (concat "^[ \t]*\\("
+                               (mapconcat #'identity (nreverse branches) "\\|")
+                               "\\)"))
+             (snapshot (mapcar (lambda (elt)
+                                 (cons (car elt)
+                                       (if (stringp (cdr elt))
+                                           (copy-sequence (cdr elt))
+                                         (cdr elt))))
+                               valign-box-charset-alist))
+             (entry (vector table-re rules upper-left)))
+        (setq valign--charset-cache (cons snapshot entry))
+        entry))))
 
 ;;;; Auxilary
 
@@ -406,16 +489,15 @@ If the table is not a table.el table, DON’T specify CHARSET.
 Assumes the point is at the beginning of the line."
   (save-excursion
     (skip-chars-forward " \t")
-    (if charset
-        ;; Check for table.el tables.
-        (let ((charset (or charset (cdar valign-box-charset-alist))))
-          (member (valign--char-after-as-string)
-                  (list (valign-box-char 1 charset)
-                        (valign-box-char 4 charset)
-                        (valign-box-char 7 charset))))
-      ;; Check for org/markdown tables.
-      (and (eq (char-after) ?|)
-           (valign--separator-p (1+ (point)))))))
+    (let ((ch (char-after)))
+      (if charset
+          ;; Check for table.el tables.
+          (or (eq ch (valign--box-char-code 1 charset))
+              (eq ch (valign--box-char-code 4 charset))
+              (eq ch (valign--box-char-code 7 charset)))
+        ;; Check for org/markdown tables.
+        (and (eq ch ?|)
+             (valign--separator-p (1+ (point))))))))
 
 (defun valign--calculate-cell-width (limit &optional charset)
   "Return a list of column widths.
@@ -495,45 +577,25 @@ TYPE must be 'org.  Start at point, stop at LIMIT."
   (save-excursion
     (beginning-of-line)
     (skip-chars-forward " \t")
-    ;; CHAR is the first character, CHAR 2 is the one after it.
-    (let ((char (valign--char-after-as-string))
-          (char2 (valign--char-after-as-string (1+ (point)))))
-      (or (equal char "|")
-          (cl-loop
-           for elt in valign-box-charset-alist
-           for charset = (cdr elt)
-           if (or (equal char (valign-box-char 'v charset))
-                  (and (equal char
-                              (valign-box-char 1 charset))
-                       (member char2
-                               (list (valign-box-char 2 charset)
-                                     (valign-box-char 3 charset)
-                                     (valign-box-char 'h charset))))
-                  (and (equal char
-                              (valign-box-char 4 charset))
-                       (member char2
-                               (list (valign-box-char 5 charset)
-                                     (valign-box-char 6 charset)
-                                     (valign-box-char 'h charset))))
-                  (and (equal char
-                              (valign-box-char 7 charset))
-                       (member char2
-                               (list (valign-box-char 8 charset)
-                                     (valign-box-char 9 charset)
-                                     (valign-box-char 'h charset)))))
-           return t
-           finally return nil)))))
+    (let ((ch (char-after)))
+      (cond
+       ((null ch) nil)
+       ((eq ch ?|) t)
+       (t
+        (let ((rule (assq ch (aref (valign--charset-cache-ensure) 1))))
+          (when rule
+            (let ((allowed (cdr rule)))
+              (or (eq allowed t)
+                  (and (memq (char-after (1+ (point))) allowed) t))))))))))
 
 (defun valign--align-p ()
   "Return non-nil if we should align the table at point."
-  (save-excursion
-    (beginning-of-line)
-    (let ((face (plist-get (text-properties-at (point)) 'face)))
-      ;; Don’t align tables in org blocks.
-      (not (and (consp face)
-                (or (memq 'org-block face)
-                    (equal (plist-get face :inherit)
-                           '(org-block))))))))
+  (let ((face (get-text-property (line-beginning-position) 'face)))
+    ;; Don’t align tables in org blocks.
+    (not (and (consp face)
+              (or (memq 'org-block face)
+                  (equal (plist-get face :inherit)
+                         '(org-block)))))))
 
 (defun valign--beginning-of-table ()
   "Go backward to the beginning of the table at point.
@@ -541,23 +603,25 @@ Assumes point is on a table."
   ;; This implementation allows non-table lines before a table, e.g.,
   ;; #+latex: xxx
   ;; |------+----|
-  (when (valign--at-table-p)
-    (beginning-of-line))
-  (while (and (< (point-min) (point))
-              (valign--at-table-p))
-    (forward-line -1))
-  (unless (valign--at-table-p)
-    (forward-line 1)))
+  (let ((at-table (valign--at-table-p)))
+    (when at-table
+      (beginning-of-line)
+      (while (and (< (point-min) (point))
+                  (progn
+                    (forward-line -1)
+                    (setq at-table (valign--at-table-p))))))
+    (unless at-table
+      (forward-line 1))))
 
 (defun valign--end-of-table ()
   "Go forward to the end of the table at point.
 Assumes point is on a table."
   (let ((start (point)))
     (when (valign--at-table-p)
-      (beginning-of-line))
-    (while (and (< (point) (point-max))
-                (valign--at-table-p))
-      (forward-line 1))
+      (beginning-of-line)
+      (while (and (zerop (forward-line 1))
+                  (< (point) (point-max))
+                  (valign--at-table-p))))
     (unless (<= (point) start)
       (skip-chars-backward "\n"))
     (when (< (point) start)
@@ -745,22 +809,24 @@ at the end of the table."
                  (or force
                      (not (memq (or this-command last-command)
                                 valign-not-align-after-list))))
-        (save-excursion
-          (valign--beginning-of-table)
-          (let ((table-beg (point))
-                (table-end (save-excursion
-                             (valign--end-of-table)
-                             (point))))
-            (if (or (eq valign-max-table-size 0)
-                    (<= (- table-end table-beg) valign-max-table-size))
-                (if (valign--guess-charset)
-                    (valign--table-2)
-                  (valign-table-1))
-              ;; Can't align the table, put fallback-face on.
-              (valign--clean-text-property table-beg table-end)
-              (valign--put-overlay table-beg table-end
-                                   'face 'valign-table-fallback))))
-        (when go-to-end (valign--end-of-table)))
+        (let (table-end)
+          (save-excursion
+            (valign--beginning-of-table)
+            (let ((table-beg (point))
+                  (charset (valign--guess-charset)))
+              (setq table-end (save-excursion
+                                (valign--end-of-table)
+                                (point)))
+              (if (or (eq valign-max-table-size 0)
+                      (<= (- table-end table-beg) valign-max-table-size))
+                  (if charset
+                      (valign--table-2 table-beg table-end charset)
+                    (valign-table-1 table-beg table-end))
+                ;; Can't align the table, put fallback-face on.
+                (valign--clean-text-property table-beg table-end)
+                (valign--put-overlay table-beg table-end
+                                     'face 'valign-table-fallback))))
+          (when go-to-end (goto-char table-end))))
 
     ((valign-parse-error error)
      (valign--clean-text-property
@@ -772,13 +838,17 @@ at the end of the table."
            (debug 'valign-parse-error)
          (message "%s" (error-message-string err)))))))
 
-(defun valign-table-1 ()
-  "Visually align the table at point."
-  (valign--beginning-of-table)
+(defun valign-table-1 (&optional table-beg table-end)
+  "Visually align the table at point.
+Optional TABLE-BEG and TABLE-END specify precomputed table bounds."
+  (if table-beg
+      (goto-char table-beg)
+    (valign--beginning-of-table)
+    (setq table-beg (point)))
   (let* ((space-width (valign--glyph-width-of " " (point)))
          (bar-width (valign--glyph-width-of "|" (point)))
-         (table-beg (point))
-         (table-end (save-excursion (valign--end-of-table) (point)))
+         (table-end (or table-end
+                        (save-excursion (valign--end-of-table) (point))))
          ;; Very hacky, but..
          (_ (valign--clean-text-property table-beg table-end))
          (column-width-list (valign--calculate-cell-width table-end))
@@ -887,16 +957,20 @@ Assumes point is at (2).
                       (+ column-start
                          (- col-width cell-width)))))))))
 
-(defun valign--table-2 ()
-  "Visually align the table.el table at point."
+(defun valign--table-2 (&optional table-beg table-end charset)
+  "Visually align the table.el table at point.
+Optional TABLE-BEG, TABLE-END, and CHARSET specify precomputed values."
   ;; Instead of overlays, we use text properties in this function.
   ;; Too many overlays degrades performance, and we add a whole bunch
   ;; of them in this function, so better use text properties.
-  (valign--beginning-of-table)
-  (let* ((charset (valign--guess-charset))
+  (if table-beg
+      (goto-char table-beg)
+    (valign--beginning-of-table)
+    (setq table-beg (point)))
+  (let* ((charset (or charset (valign--guess-charset)))
          (ucharset (alist-get 'unicode valign-box-charset-alist))
-         (table-beg (point))
-         (table-end (save-excursion (valign--end-of-table) (point)))
+         (table-end (or table-end
+                        (save-excursion (valign--end-of-table) (point))))
          ;; Very hacky, but..
          (_ (valign--clean-text-property table-beg table-end))
          ;; Measure char width after cleaning text properties.
@@ -1010,12 +1084,13 @@ Assumes point before the first character."
 (defun valign--guess-charset ()
   "Return the charset used by the table at point.
 Assumes point at the beginning of the table."
-  (cl-loop for charset
-           in (mapcar #'cdr valign-box-charset-alist)
-           if (equal (valign--char-after-as-string)
-                     (valign-box-char 1 charset))
-           return charset
-           finally return nil))
+  (let ((ch (char-after)))
+    (when (or (eq ch ?\s) (eq ch ?\t))
+      (save-excursion
+        (skip-chars-forward " \t")
+        (setq ch (char-after))))
+    (when ch
+      (cdr (assq ch (aref (valign--charset-cache-ensure) 2))))))
 
 ;;; Mode intergration
 
@@ -1028,22 +1103,36 @@ Force align if FORCE non-nil."
   ;; need ‘window-text-pixel-size’ to calculate text size.
   (let* ((beg (or beg (point-min)))
          (end (or end (point-max)))
-         (fontified-end end)
-         (table-beg-list
-          (cons "|" (cl-loop for elt in valign-box-charset-alist
-                             for charset = (cdr elt)
-                             collect (valign-box-char 1 charset))))
-         (table-re (rx-to-string `(or ,@table-beg-list))))
-    (when (window-live-p (get-buffer-window nil (selected-frame)))
-      (save-excursion
-        (goto-char beg)
-        (while (and (< (point) end)
-                    (re-search-forward table-re end t))
-          (condition-case err
-              (valign-table-maybe nil t)
-            (error (message "Error when aligning table: %s"
-                            (error-message-string err))))
-          (setq fontified-end (point)))))
+         (fontified-end end))
+    (when (and (display-graphic-p)
+               (not (memq (or this-command last-command)
+                          valign-not-align-after-list))
+               (window-live-p (get-buffer-window nil (selected-frame))))
+      (let ((table-re (aref (valign--charset-cache-ensure) 0))
+            (search-end (min (point-max) (1+ end))))
+        (save-excursion
+          (goto-char beg)
+          (when (and (< (point) end)
+                     (not (bolp))
+                     (not (eolp))
+                     (valign--at-table-p))
+            (let ((pos (point)))
+              (condition-case err
+                  (valign-table-maybe nil t)
+                (error (message "Error when aligning table: %s"
+                                (error-message-string err))))
+              (when (> (point) pos)
+                (setq fontified-end (max fontified-end (point))))))
+          (while (and (< (point) end)
+                      (re-search-forward table-re search-end t)
+                      (< (match-beginning 1) end))
+            (let ((pos (point)))
+              (condition-case err
+                  (valign-table-maybe nil t)
+                (error (message "Error when aligning table: %s"
+                                (error-message-string err))))
+              (when (> (point) pos)
+                (setq fontified-end (max fontified-end (point)))))))))
     (cons 'jit-lock-bounds (cons beg (max end fontified-end)))))
 
 (defvar valign-mode)
