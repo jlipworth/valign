@@ -45,12 +45,16 @@ This checks measurement selection, not real GUI font geometry."
   ;; Four discovery widths (8 calls) plus two row origins; no render widths.
   (should (= 10 (car (valign-test--align "| aaa | bbb |\n| ccc | ddd |\n")))))
 
-(ert-deftest valign-test-right-render-retains-width ()
-  ;; Four discovery AND four render widths, plus two row origins.
-  (should (= 18 (car (valign-test--align "|  1 |  2 |\n|  3 |  4 |\n")))))
+(ert-deftest valign-test-right-render-reuses-discovery-width ()
+  ;; Four discovery widths (8 calls) plus two row origins; render reuses widths.
+  (let ((res (valign-test--align "|  1 |  2 |\n|  3 |  4 |\n")))
+    (should (= 10 (car res)))
+    (should (= 4 (cadr res)))))
 
-(ert-deftest valign-test-mixed-render-measures-only-right ()
-  (should (= 14 (car (valign-test--align "| aaa |  2 |\n| ccc |  4 |\n")))))
+(ert-deftest valign-test-mixed-render-reuses-discovery-width ()
+  (let ((res (valign-test--align "| aaa |  2 |\n| ccc |  4 |\n")))
+    (should (= 10 (car res)))
+    (should (= 4 (cadr res)))))
 
 (ert-deftest valign-test-left-render-preserves-overlays ()
   (should (> (cadr (valign-test--align "| aaa | bbb |\n| ccc | ddd |\n")) 0)))

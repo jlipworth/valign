@@ -280,6 +280,37 @@ Doesn’t check if we are in a cell."
                 'right
               'left)))))))
 
+(defsubst valign--cell-content-bounds (cell-beg cell-end)
+  "Return (CONTENT-BEG . CONTENT-END) for non-empty cell [CELL-BEG, CELL-END).
+Return nil if the cell is empty.  Signal `valign-parse-error' if a
+non-empty cell lacks space padding.  Moves point."
+  (goto-char cell-beg)
+  (skip-chars-forward " " cell-end)
+  (unless (= (point) cell-end)
+    (let ((cb-strict (point))
+          ce-strict)
+      (goto-char cell-end)
+      (skip-chars-backward " " cb-strict)
+      (setq ce-strict (point))
+      (when (and (= cb-strict cell-beg)
+                 (= ce-strict cell-end))
+        (signal 'valign-parse-error
+                `("The cell should contain at least one space"
+                  ,(buffer-substring-no-properties
+                    (1- cell-beg) (1+ cell-end)))))
+      ;; Preserve one space on either side of the content when present,
+      ;; so typing a space in a cell keeps it as cell content rather
+      ;; than treating it as padding.
+      (cons (if (<= (- cb-strict cell-beg) 1)
+                cb-strict (1- cb-strict))
+            (if (<= (- cell-end ce-strict) 1)
+                ce-strict (1+ ce-strict))))))
+
+(defun valign--signal-column-mismatch ()
+  "Signal a `valign-parse-error' for mismatched table column counts."
+  (signal 'valign-parse-error
+          '("The number of columns for each row don’t match, maybe a bar (|) is missing?")))
+
 (defun valign--cell-content-config (&optional bar-char)
   "Return (CELL-BEG CONTENT-BEG CONTENT-END CELL-END).
 CELL-BEG is after the left bar, CELL-END is before the right bar.
@@ -310,41 +341,15 @@ right bar."
               (signal 'valign-parse-error
                       (list (format
                              "Missing the right bar (|) around %d"
-                             (line-end-position)))))))
-      (goto-char cell-beg)
-      (skip-chars-forward " " cell-end)
-      (if (= (point) cell-end)
-          ;; Empty cell.
-          (list cell-beg
-                (min (1+ cell-beg) cell-end)
-                (max (1- cell-end) cell-beg)
-                cell-end)
-        ;; Non-empty cell.
-        (let ((content-beg-strict (point))
-              content-end-strict)
-          (goto-char cell-end)
-          (skip-chars-backward " " content-beg-strict)
-          (setq content-end-strict (point))
-          (when (and (= content-beg-strict cell-beg)
-                     (= content-end-strict cell-end))
-            (signal 'valign-parse-error
-                    `("The cell should contain at least one space"
-                      ,(buffer-substring-no-properties
-                        (1- cell-beg) (1+ cell-end)))))
-          ;; Calculate delimiters. Basically, we try to preserve a white
-          ;; space on the either side of the content, i.e., include them
-          ;; in (BEG . END). Because if you are typing in a cell and
-          ;; type a space, you probably want valign to keep that space
-          ;; as cell content, rather than to consider it as part of the
-          ;; padding and add overlay over it.
-          (list cell-beg
-                (if (<= (- content-beg-strict cell-beg) 1)
-                    content-beg-strict
-                  (1- content-beg-strict))
-                (if (<= (- cell-end content-end-strict) 1)
-                    content-end-strict
-                  (1+ content-end-strict))
-                cell-end))))))
+                             (line-end-position))))))
+           (bounds (valign--cell-content-bounds cell-beg cell-end)))
+      (if bounds
+          (list cell-beg (car bounds) (cdr bounds) cell-end)
+        ;; Empty cell.
+        (list cell-beg
+              (min (1+ cell-beg) cell-end)
+              (max (1- cell-end) cell-beg)
+              cell-end)))))
 
 (defun valign--cell-empty-p (&optional bar-char)
   "Return non-nil if cell is empty.
@@ -519,78 +524,310 @@ Assumes the point is at the beginning of the line."
         (and (eq ch ?|)
              (valign--separator-p (1+ (point))))))))
 
+(defsubst valign--cell-alignment-delta (cell-beg cell-end)
+  "Return 1 for left-aligned or -1 for right-aligned cell in [CELL-BEG, CELL-END)."
+  (let ((c2 (char-after (1+ cell-beg))))
+    (if (and (eq (char-after cell-beg) ?\s) c2 (not (eq c2 ?\s)))
+        1
+      (if (and (eq (char-before cell-end) ?\s)
+               (let ((c-prev (char-before (1- cell-end))))
+                 (and c-prev (not (eq c-prev ?\s)))))
+          -1
+        1))))
+
 (defun valign--calculate-cell-width (limit &optional charset)
   "Return a list of column widths.
 Each column width is the largest cell width of the column.  Start
 from point, stop at LIMIT.  If the table is a table.el table, you
 need to specify CHARSET."
   (let* ((bar-char (if charset (valign-box-char 'v charset) "|"))
-         row-idx column-idx matrix row)
-    (ignore row-idx)
+         (max-widths nil)
+         (col-count nil)
+         (limit (min limit (point-max))))
     (save-excursion
-      (valign--do-row row-idx limit
+      (while (< (point) limit)
+        (beginning-of-line)
         (unless (valign--separator-line-p charset)
-          (setq row nil)
-          (valign--do-column column-idx bar-char
-            ;; Point is after the left “|”.
-            (push (valign--cell-nonempty-width bar-char) row))
-          (push (reverse row) matrix))))
-    ;; Sanity check.
-    (unless (valign---check-dimension matrix)
-      (signal 'valign-parse-error '("The number of columns for each row don’t match, maybe a bar (|) is missing?")))
-    (setq matrix (valign--transpose (reverse matrix)))
+          (let ((bol (point))
+                (eol (line-end-position))
+                (col-idx 0)
+                (first-row-widths nil)
+                cell-beg next-bar)
+            (when (search-forward bar-char eol t)
+              (setq cell-beg (point))
+              (while (search-forward bar-char eol t)
+                (setq next-bar (point))
+                (let* ((cell-end (match-beginning 0))
+                       (bounds (valign--cell-content-bounds cell-beg cell-end))
+                       (w (if bounds
+                              (valign--pixel-width-from-to
+                               (car bounds) (cdr bounds) bol)
+                            0)))
+                  (if max-widths
+                      (progn
+                        (when (>= col-idx col-count)
+                          (valign--signal-column-mismatch))
+                        (when (> w (aref max-widths col-idx))
+                          (aset max-widths col-idx w)))
+                    (push w first-row-widths)))
+                (goto-char next-bar)
+                (setq cell-beg next-bar
+                      col-idx (1+ col-idx))))
+            (if max-widths
+                (unless (= col-idx col-count)
+                  (valign--signal-column-mismatch))
+              (setq col-count col-idx
+                    max-widths (vconcat (nreverse first-row-widths))))))
+        (forward-line 1)))
     ;; Add 8 pixels of padding.
-    (mapcar (lambda (col) (+ (apply #'max col) 8)) matrix)))
+    (when max-widths
+      (let ((res nil)
+            (i (1- col-count)))
+        (while (>= i 0)
+          (push (+ (aref max-widths i) 8) res)
+          (setq i (1- i)))
+        res))))
 
-(cl-defmethod valign--calculate-alignment ((type (eql markdown)) limit)
-  "Return a list of alignments ('left or 'right) for each column.
-TYPE must be 'markdown.  Start at point, stop at LIMIT."
-  (ignore type)
-  (let (row-idx column-idx matrix row)
-    (ignore row-idx)
-    (save-excursion
-      (valign--do-row row-idx limit
-        (when (valign--separator-line-p)
-          (setq row nil)
-          (valign--do-column column-idx "|"
-            (push (valign--alignment-from-seperator) row))
-          (push (reverse row) matrix))))
-    ;; Sanity check.
-    (unless (valign---check-dimension matrix)
-      (signal 'valign-parse-error '("The number of columns for each row don’t match, maybe a bar (|) is missing?")))
-    (setq matrix (valign--transpose (reverse matrix)))
-    (if matrix
-        (mapcar #'car matrix)
-      (dotimes (_ (or column-idx 0) matrix)
-        (push 'left matrix)))))
+(defun valign--calculate-alignment (type limit)
+  "Return a list of alignments (`left' or `right') for each column.
+TYPE must be `org' or `markdown'.  Start at point, stop at LIMIT."
+  (let ((limit (min limit (point-max))))
+    (cond
+     ((eq type 'markdown)
+      (let ((first-row nil)
+            (col-count nil))
+        (save-excursion
+          (while (< (point) limit)
+            (beginning-of-line)
+            (when (valign--separator-line-p)
+              (let ((eol (line-end-position))
+                    (col-idx 0)
+                    (row nil)
+                    cell-beg next-bar)
+                (when (search-forward "|" eol t)
+                  (setq cell-beg (point))
+                  (while (search-forward "|" eol t)
+                    (setq next-bar (point))
+                    (unless first-row
+                      (goto-char cell-beg)
+                      (push (valign--alignment-from-seperator) row))
+                    (goto-char next-bar)
+                    (setq cell-beg next-bar
+                          col-idx (1+ col-idx))))
+                (if col-count
+                    (unless (= col-idx col-count)
+                      (valign--signal-column-mismatch))
+                  (setq col-count col-idx
+                        first-row (nreverse row)))))
+            (forward-line 1)))
+        first-row))
+     ((eq type 'org)
+      ;; Why can’t infer the alignment on each cell by its space padding?
+      ;; Because the widest cell of a column has one space on both side,
+      ;; making it impossible to infer the alignment.
+      (let ((balance nil)
+            (col-count nil))
+        (save-excursion
+          (while (< (point) limit)
+            (beginning-of-line)
+            (unless (valign--separator-line-p)
+              (let ((eol (line-end-position))
+                    (col-idx 0)
+                    (first-row nil)
+                    cell-beg next-bar)
+                (when (search-forward "|" eol t)
+                  (setq cell-beg (point))
+                  (while (search-forward "|" eol t)
+                    (setq next-bar (point))
+                    (let* ((cell-end (match-beginning 0))
+                           (delta (valign--cell-alignment-delta
+                                   cell-beg cell-end)))
+                      (if balance
+                          (progn
+                            (when (>= col-idx col-count)
+                              (valign--signal-column-mismatch))
+                            (aset balance col-idx
+                                  (+ (aref balance col-idx) delta)))
+                        (push delta first-row)))
+                    (goto-char next-bar)
+                    (setq cell-beg next-bar
+                          col-idx (1+ col-idx))))
+                (if balance
+                    (unless (= col-idx col-count)
+                      (valign--signal-column-mismatch))
+                  (setq col-count col-idx
+                        balance (vconcat (nreverse first-row))))))
+            (forward-line 1)))
+        (when balance
+          (let ((res nil)
+                (i (1- col-count)))
+            (while (>= i 0)
+              (push (if (> (aref balance i) 0) 'left 'right) res)
+              (setq i (1- i)))
+            res))))
+     (t
+      (error "Unsupported table type: %S" type)))))
 
-(cl-defmethod valign--calculate-alignment ((type (eql org)) limit)
-  "Return a list of alignments ('left or 'right) for each column.
-TYPE must be 'org.  Start at point, stop at LIMIT."
-  ;; Why can’t infer the alignment on each cell by its space padding?
-  ;; Because the widest cell of a column has one space on both side,
-  ;; making it impossible to infer the alignment.
-  (ignore type)
-  (let (column-idx row-idx row matrix)
-    (ignore row-idx)
+(defun valign--analyze-table (table-beg table-end table-type)
+  "Analyze an Org or Markdown table between TABLE-BEG and TABLE-END.
+TABLE-TYPE is `org' or `markdown'.
+Return a vector [COL-WIDTHS COL-ALIGNMENTS ROWS], where:
+- COL-WIDTHS is a vector of padded column widths (or nil if no data rows),
+- COL-ALIGNMENTS is a vector of `left'/`right' symbols (or nil),
+- ROWS is a list of row descriptors in buffer order:
+  either (sep BOL . AFTER-BAR) for separator rows, or
+  [BOL AFTER-BAR LAST-BAR-POS CELL-VEC] for data rows, where CELL-VEC
+  stores 6 slots per column: CELL-BEG, CONTENT-BEG, CONTENT-END,
+  CELL-END, EMPTY-P, CELL-WIDTH."
+  (let ((limit (min table-end (point-max)))
+        (is-org (eq table-type 'org))
+        (is-md (eq table-type 'markdown))
+        (max-widths nil)
+        (col-count nil)
+        (align-balance nil)
+        (md-aligns nil)
+        (sep-col-count nil)
+        (rows nil))
     (save-excursion
-      (valign--do-row row-idx limit
-        (unless (valign--separator-line-p)
-          (setq row nil)
-          (valign--do-column column-idx "|"
-            (push (valign--cell-alignment) row))
-          (push (reverse row) matrix)))
-      ;; Sanity check.
-      (unless (valign---check-dimension matrix)
-        (signal 'valign-parse-error '("The number of columns for each row don’t match, maybe a bar (|) is missing?")))
-      (setq matrix (valign--transpose (reverse matrix)))
-      ;; For each column, we take the majority.
-      (mapcar (lambda (col)
-                (let ((left-count (cl-count 'left col))
-                      (right-count (cl-count 'right col)))
-                  (if (> left-count right-count)
-                      'left 'right)))
-              matrix))))
+      (goto-char table-beg)
+      (while (< (point) limit)
+        (beginning-of-line)
+        (let ((bol (point))
+              (eol (line-end-position)))
+          (unless (search-forward "|" eol t)
+            (signal 'valign-parse-error
+                    (list (format "Missing the right bar (|) around %s"
+                                  (point)))))
+          (let ((after-bar (point)))
+            (if (valign--separator-p)
+                (progn
+                  (push (cons 'sep (cons bol after-bar)) rows)
+                  (let ((col-idx 0)
+                        (sep-row nil)
+                        (cell-beg after-bar)
+                        next-bar)
+                    (if is-md
+                        (while (search-forward "|" eol t)
+                          (setq next-bar (point))
+                          (unless md-aligns
+                            (goto-char cell-beg)
+                            (push (valign--alignment-from-seperator) sep-row))
+                          (goto-char next-bar)
+                          (setq cell-beg next-bar
+                                col-idx (1+ col-idx)))
+                      (while (re-search-forward "[|+]" eol t)
+                        (setq col-idx (1+ col-idx))))
+                    (when (zerop col-idx)
+                      (valign--signal-column-mismatch))
+                    (if sep-col-count
+                        (unless (= col-idx sep-col-count)
+                          (valign--signal-column-mismatch))
+                      (setq sep-col-count col-idx)
+                      (when is-md
+                        (setq md-aligns (vconcat (nreverse sep-row)))))))
+              ;; Data row.
+              (let ((cell-beg after-bar)
+                    (col-idx 0)
+                    (cell-vec (and col-count (make-vector (* 6 col-count) nil)))
+                    (first-cells nil)
+                    (first-widths nil)
+                    (first-deltas nil)
+                    (off 0)
+                    next-bar)
+                (while (search-forward "|" eol t)
+                  (setq next-bar (point))
+                  (let ((cell-end (match-beginning 0)))
+                    (when (and col-count (>= col-idx col-count))
+                      (valign--signal-column-mismatch))
+                    (let* ((bounds (valign--cell-content-bounds
+                                    cell-beg cell-end))
+                           (empty-p (null bounds))
+                           (content-beg (if bounds
+                                            (car bounds)
+                                          (min (1+ cell-beg) cell-end)))
+                           (content-end (if bounds
+                                            (cdr bounds)
+                                          (max (1- cell-end) cell-beg)))
+                           (width (if bounds
+                                      (valign--pixel-width-from-to
+                                       content-beg content-end bol)
+                                    0)))
+                      (if cell-vec
+                          (progn
+                            (when (> width (aref max-widths col-idx))
+                              (aset max-widths col-idx width))
+                            (when is-org
+                              (aset align-balance col-idx
+                                    (+ (aref align-balance col-idx)
+                                       (valign--cell-alignment-delta
+                                        cell-beg cell-end))))
+                            (aset cell-vec off cell-beg)
+                            (aset cell-vec (+ off 1) content-beg)
+                            (aset cell-vec (+ off 2) content-end)
+                            (aset cell-vec (+ off 3) cell-end)
+                            (aset cell-vec (+ off 4) empty-p)
+                            (aset cell-vec (+ off 5) width)
+                            (setq off (+ off 6)))
+                        (push width first-widths)
+                        (when is-org
+                          (push (valign--cell-alignment-delta cell-beg cell-end)
+                                first-deltas))
+                        (push width first-cells)
+                        (push empty-p first-cells)
+                        (push cell-end first-cells)
+                        (push content-end first-cells)
+                        (push content-beg first-cells)
+                        (push cell-beg first-cells))))
+                  (goto-char next-bar)
+                  (setq cell-beg next-bar
+                        col-idx (1+ col-idx)))
+                (if col-count
+                    (unless (= col-idx col-count)
+                      (valign--signal-column-mismatch))
+                  (setq col-count col-idx
+                        max-widths (vconcat (nreverse first-widths))
+                        cell-vec (make-vector (* 6 col-count) nil))
+                  (when is-org
+                    (setq align-balance (vconcat (nreverse first-deltas))))
+                  ;; FIRST-CELLS has chunks of 6 pushed in reverse order
+                  ;; (cell-beg at head of each 6-element group, latest column first).
+                  (let ((c (1- col-count))
+                        (p first-cells))
+                    (while (>= c 0)
+                      (let ((base (* 6 c)))
+                        (aset cell-vec base (car p))
+                        (aset cell-vec (+ base 1) (nth 1 p))
+                        (aset cell-vec (+ base 2) (nth 2 p))
+                        (aset cell-vec (+ base 3) (nth 3 p))
+                        (aset cell-vec (+ base 4) (nth 4 p))
+                        (aset cell-vec (+ base 5) (nth 5 p)))
+                      (setq p (nthcdr 6 p)
+                            c (1- c)))))
+                (push (vector bol after-bar (1- cell-beg) cell-vec) rows)))))
+        (forward-line 1)))
+    (when (and sep-col-count
+               (or (null col-count)
+                   (/= sep-col-count col-count)))
+      (valign--signal-column-mismatch))
+    ;; Add 8 pixels of padding to column widths.
+    (when max-widths
+      (let ((i 0))
+        (while (< i col-count)
+          (aset max-widths i (+ (aref max-widths i) 8))
+          (setq i (1+ i)))))
+    (let ((alignments
+           (cond
+            (is-md md-aligns)
+            ((and is-org align-balance)
+             (let ((vec (make-vector col-count 'left))
+                   (i 0))
+               (while (< i col-count)
+                 (unless (> (aref align-balance i) 0)
+                   (aset vec i 'right))
+                 (setq i (1+ i)))
+               vec))
+            (t nil))))
+      (vector max-widths alignments (nreverse rows)))))
 
 (defun valign--at-table-p ()
   "Return non-nil if point is in a table."
@@ -660,8 +897,7 @@ PROPS contains properties and values."
   "Put text property between BEG and END.
 PROPS contains properties and values."
   (with-silent-modifications
-    (add-text-properties beg end props)
-    (put-text-property beg end 'valign t)))
+    (add-text-properties beg end (cons 'valign (cons t props)))))
 
 (defsubst valign--space (xpos)
   "Return a display property that aligns to XPOS."
@@ -785,26 +1021,33 @@ Assumes point is on the right bar or plus sign."
                        'display (valign--space right-pos)
                        'face '(:strike-through t)))
 
-(defun valign--align-separator-row (column-width-list)
+(defun valign--align-separator-row (column-width-list &optional bol ln-width)
   "Align the separator row in multi column style.
-COLUMN-WIDTH-LIST is returned by `valign--calculate-cell-width'."
+COLUMN-WIDTH-LIST is returned by `valign--calculate-cell-width'.
+Optional BOL and LN-WIDTH cache `line-beginning-position' and
+pixel line-number width."
   (let ((bar-width (valign--glyph-width-of "|" (point)))
         (space-width (valign--glyph-width-of " " (point)))
         (column-start (point))
-        (col-idx 0)
-        (pos (valign--pixel-x (point))))
+        (widths column-width-list)
+        (eol (line-end-position))
+        (pos (valign--pixel-x (point) bol ln-width)))
     ;; Render the first left bar.
     (valign--maybe-render-bar (1- (point)))
     ;; Add overlay in each column.
-    (while (re-search-forward "[|\\+]" (line-end-position) t)
+    (while (re-search-forward "[|+]" eol t)
+      (unless widths
+        (valign--signal-column-mismatch))
       ;; Render the right bar.
       (valign--maybe-render-bar (1- (point)))
-      (let ((column-width (nth col-idx column-width-list)))
+      (let ((column-width (car widths)))
         (valign--separator-row-add-overlay
          column-start (1- (point)) (+ pos column-width space-width))
         (setq column-start (point)
-              pos (+ pos column-width bar-width space-width))
-        (cl-incf col-idx)))))
+              pos (+ pos column-width bar-width space-width)
+              widths (cdr widths))))
+    (when widths
+      (valign--signal-column-mismatch))))
 
 (defun valign--guess-table-type ()
   "Return either 'org or 'markdown."
@@ -891,65 +1134,65 @@ Optional TABLE-BEG and TABLE-END specify precomputed table bounds."
       (goto-char table-beg)
     (valign--beginning-of-table)
     (setq table-beg (point)))
-  (let* ((space-width (valign--glyph-width-of " " (point)))
-         (bar-width (valign--glyph-width-of "|" (point)))
+  (let* ((space-width (valign--glyph-width-of " " table-beg))
+         (bar-width (valign--glyph-width-of "|" table-beg))
+         (ln-width (line-number-display-width 'pixel))
          (table-end (or table-end
                         (save-excursion (valign--end-of-table) (point))))
          ;; Very hacky, but..
          (_ (valign--clean-text-property table-beg table-end))
-         (column-width-list (valign--calculate-cell-width table-end))
-         (column-alignment-list (valign--calculate-alignment
-                                 (valign--guess-table-type) table-end))
-         row-idx column-idx column-start)
-    (ignore row-idx)
-
+         (analysis (valign--analyze-table
+                    table-beg table-end (valign--guess-table-type)))
+         (col-widths (aref analysis 0))
+         (col-alignments (aref analysis 1))
+         (rows (aref analysis 2))
+         (col-width-list (and col-widths (append col-widths nil)))
+         (col-count (if col-widths (length col-widths) 0))
+         (align-count (if col-alignments (length col-alignments) 0)))
     ;; Align each row.
-    (valign--do-row row-idx table-end
-      (unless (search-forward "|" (line-end-position) t)
-        (signal 'valign-parse-error
-                (list (format "Missing the right bar (|) around %s"
-                              (point)))))
-      (if (valign--separator-p)
-          ;; Separator row.
-          (valign--align-separator-row column-width-list)
-
-        ;; Not separator row, align each cell. ‘column-start’ is the
-        ;; pixel position of the current point, i.e., after the left
-        ;; bar.
-        (setq column-start (valign--pixel-x (point)))
-
-        (valign--do-column column-idx "|"
-          (save-excursion
-            ;; We are after the left bar (“|”).
-            ;; Render the left bar.
-            (valign--maybe-render-bar (1- (point)))
-            ;; Start aligning this cell.
-            ;;      Pixel width of the column.
-            (let* ((col-width (nth column-idx column-width-list))
-                   ;; left or right aligned.
-                   (alignment (nth column-idx column-alignment-list))
-                   ;; Pixel width of the cell.
-                   (cell-width (if (eq alignment 'right)
-                                   (valign--cell-content-width)
-                                 0)))
-              ;; Align cell.
-              (pcase-let ((`(,cell-beg ,content-beg
-                                       ,content-end ,cell-end)
-                           (valign--cell-content-config)))
-                (valign--cell col-width alignment cell-width
-                              cell-beg content-beg
-                              content-end cell-end
-                              column-start space-width))
-              ;; Update ‘column-start’ for the next cell.
+    (dolist (row rows)
+      (if (consp row)
+          ;; Separator row: (sep bol . after-bar)
+          (progn
+            (goto-char (cddr row))
+            (valign--align-separator-row col-width-list (cadr row) ln-width))
+        ;; Data row: [bol after-bar last-bar-pos cell-vec]
+        (let* ((bol (aref row 0))
+               (after-bar (aref row 1))
+               (last-bar-pos (aref row 2))
+               (cells (aref row 3))
+               (column-start (valign--pixel-x after-bar bol ln-width))
+               (col-idx 0)
+               (off 0))
+          (while (< col-idx col-count)
+            (let* ((cell-beg (aref cells off))
+                   (content-beg (aref cells (+ off 1)))
+                   (content-end (aref cells (+ off 2)))
+                   (cell-end (aref cells (+ off 3)))
+                   (empty-p (aref cells (+ off 4)))
+                   (cell-width (aref cells (+ off 5)))
+                   (col-width (aref col-widths col-idx))
+                   (alignment (and (< col-idx align-count)
+                                   (aref col-alignments col-idx))))
+              (when valign-fancy-bar
+                (valign--render-bar (1- cell-beg)))
+              (valign--cell col-width alignment cell-width
+                            cell-beg content-beg
+                            content-end cell-end
+                            column-start space-width
+                            (if empty-p 'empty 'non-empty))
               (setq column-start (+ column-start col-width
-                                    bar-width space-width)))))
-        ;; Now we are at the last right bar.
-        (valign--maybe-render-bar (1- (point)))))))
+                                    bar-width space-width)
+                    col-idx (1+ col-idx)
+                    off (+ off 6))))
+          (when valign-fancy-bar
+            (valign--render-bar last-bar-pos)))))))
 
 (defun valign--cell (col-width alignment cell-width
                                cell-beg content-beg
                                content-end cell-end
-                               column-start space-width)
+                               column-start space-width
+                               &optional empty-state)
   "Align the cell at point.
 
 For an example cell:
@@ -961,7 +1204,7 @@ For an example cell:
  <--------6---------->
 
 COL-WIDTH     (6) Pixel width of the column
-ALIGNMENT         'left or 'right
+ALIGNMENT         `left' or `right'
 CELL-WIDTH    (5) Pixel width of the cell content
 CELL-BEG      (1) Beginning of the cell
 CONTENT-BEG   (2) Beginning of the cell content[1]
@@ -969,39 +1212,35 @@ CONTENT-END   (3) End of the cell content[1]
 CELL-END      (4) End of the cell
 COLUMN-START  (1) Pixel x-position of the beginning of the cell
 SPACE-WIDTH       Pixel width of a space character
+EMPTY-STATE       Optional `empty' or `non-empty' to skip re-scanning
 
-Assumes point is at (2).
+Assumes point is at (2) when EMPTY-STATE is nil.
 
 [1] This is not completely true, see `valign--cell-content-config'."
-  (cl-labels ((valign--put-ov
-               (beg end xpos)
-               (valign--put-overlay beg end 'display
-                                    (valign--space xpos))))
+  (let ((end-pos (+ column-start col-width space-width)))
     (cond ((= cell-beg content-beg)
            ;; This cell has only one space.
-           (valign--put-ov
-            cell-beg cell-end
-            (+ column-start col-width space-width)))
+           (valign--put-overlay cell-beg cell-end
+                                'display (valign--space end-pos)))
           ;; Empty cell.  Sometimes empty cells are
           ;; longer than other non-empty cells (see
-          ;; `valign--cell-width'), so we put overlay on
+          ;; `valign--cell-nonempty-width'), so we put overlay on
           ;; all but the first white space.
-          ((valign--cell-empty-p)
-           (valign--put-ov
-            content-beg cell-end
-            (+ column-start col-width space-width)))
+          ((if empty-state
+               (eq empty-state 'empty)
+             (valign--cell-empty-p))
+           (valign--put-overlay content-beg cell-end
+                                'display (valign--space end-pos)))
           ;; A normal cell.
-          (t
-           (pcase alignment
-             ;; Align a left-aligned cell.
-             ('left (valign--put-ov content-end cell-end
-                                    (+ column-start
-                                       col-width space-width)))
-             ;; Align a right-aligned cell.
-             ('right (valign--put-ov
-                      cell-beg content-beg
-                      (+ column-start
-                         (- col-width cell-width)))))))))
+          ((eq alignment 'left)
+           (valign--put-overlay content-end cell-end
+                                'display (valign--space end-pos)))
+          ((eq alignment 'right)
+           (valign--put-overlay cell-beg content-beg
+                                'display
+                                (valign--space
+                                 (+ column-start
+                                    (- col-width cell-width))))))))
 
 (defun valign--table-2 (&optional table-beg table-end charset)
   "Visually align the table.el table at point.
@@ -1015,6 +1254,9 @@ Optional TABLE-BEG, TABLE-END, and CHARSET specify precomputed values."
     (setq table-beg (point)))
   (let* ((charset (or charset (valign--guess-charset)))
          (ucharset (alist-get 'unicode valign-box-charset-alist))
+         (v-char (valign-box-char 'v charset))
+         (v-code (valign--box-char-code 'v charset))
+         (uv-char (valign-box-char 'v ucharset))
          (table-end (or table-end
                         (save-excursion (valign--end-of-table) (point))))
          ;; Very hacky, but..
@@ -1022,10 +1264,13 @@ Optional TABLE-BEG, TABLE-END, and CHARSET specify precomputed values."
          ;; Measure char width after cleaning text properties.
          ;; Otherwise the measurement is not accurate.
          (char-width (with-silent-modifications
-                       (insert (valign-box-char 'h ucharset))
-                       (prog1 (valign--pixel-width-from-to
-                               (1- (point)) (point))
-                         (backward-delete-char 1))))
+                       (let ((pos (point)))
+                         (insert (valign-box-char 'h ucharset))
+                         (let ((end (point)))
+                           (unwind-protect
+                               (valign--pixel-width-from-to pos end)
+                             (delete-region pos end))))))
+         (ln-width (line-number-display-width 'pixel))
          (column-width-list
           ;; Make every width multiples of CHAR-WIDTH.
           (mapcar (lambda (x)
@@ -1033,45 +1278,49 @@ Optional TABLE-BEG, TABLE-END, and CHARSET specify precomputed values."
                     ;; `valign--calculate-cell-width'.
                     (* char-width (1+ (/ (- x 8) char-width))))
                   (valign--calculate-cell-width table-end charset)))
-         (row-idx 0)
+         (column-width-vec (vconcat column-width-list))
+         (column-count (length column-width-vec))
          (column-idx 0)
          (column-start 0))
-    (while (< (point) table-end)
-      (save-excursion
-        (skip-chars-forward " \t")
-        (if (not (equal (valign--char-after-as-string)
-                        (valign-box-char 'v charset)))
-            ;; Render separator line.
-            (valign--align-separator-row-full
-             column-width-list
-             (cond ((valign--first-line-p table-beg table-end)
-                    '(1 2 3))
-                   ((valign--last-line-p table-beg table-end)
-                    '(7 8 9))
-                   (t '(4 5 6)))
-             charset char-width)
-          ;; Render normal line.
-          (setq column-start (valign--pixel-x (point))
-                column-idx 0)
-          (while (search-forward (valign-box-char 'v charset)
-                                 (line-end-position) t)
-            (valign--put-text-prop
-             (1- (point)) (point)
-             'display (valign-box-char 'v ucharset))
-            (unless (looking-at "\n")
-              (pcase-let ((col-width (nth column-idx column-width-list))
-                          (`(,cell-beg ,content-beg
-                                       ,content-end ,cell-end)
-                           (valign--cell-content-config
-                            (valign-box-char 'v charset))))
-                (valign--put-text-prop
-                 content-end cell-end 'display
-                 (valign--space (+ column-start col-width char-width)))
-                (cl-incf column-idx)
-                (setq column-start
-                      (+ column-start col-width char-width)))))))
-      (cl-incf row-idx)
-      (forward-line))))
+    (with-silent-modifications
+      (while (< (point) table-end)
+        (save-excursion
+          (let ((bol (point))
+                (eol (line-end-position)))
+            (skip-chars-forward " \t")
+            (if (not (eq (char-after) v-code))
+                ;; Render separator line.
+                (valign--align-separator-row-full
+                 column-width-list
+                 (cond ((= bol table-beg) '(1 2 3))
+                       ((>= eol table-end) '(7 8 9))
+                       (t '(4 5 6)))
+                 charset char-width)
+              ;; Render normal line.
+              (setq column-start (valign--pixel-x (point) bol ln-width)
+                    column-idx 0)
+              (while (search-forward v-char eol t)
+                (add-text-properties (1- (point)) (point)
+                                     (list 'display uv-char 'valign t))
+                (unless (or (= (point) eol)
+                            (save-excursion
+                              (skip-chars-forward " \t" eol)
+                              (= (point) eol)))
+                  (when (>= column-idx column-count)
+                    (valign--signal-column-mismatch))
+                  (let* ((col-width (aref column-width-vec column-idx))
+                         (cfg (valign--cell-content-config v-char))
+                         (content-end (nth 2 cfg))
+                         (cell-end (nth 3 cfg)))
+                    (add-text-properties
+                     content-end cell-end
+                     (list 'display
+                           (valign--space (+ column-start col-width char-width))
+                           'valign t))
+                    (setq column-idx (1+ column-idx)
+                          column-start
+                          (+ column-start col-width char-width))))))))
+        (forward-line)))))
 
 (defun valign--first-line-p (beg end)
   "Return t if the point is in the first line between BEG and END."
@@ -1097,8 +1346,15 @@ be (1 2 3), (4 5 6), or (7 8 9).  CHARSET is the same as in
 character.
 
 Assumes point before the first character."
-  (let* ((middle (valign-box-char (nth 1 codeset) charset))
-         (right (valign-box-char (nth 2 codeset) charset))
+  (let* ((middle-code (valign--box-char-code (nth 1 codeset) charset))
+         (right-code (valign--box-char-code (nth 2 codeset) charset))
+         (same-joint (eq middle-code right-code))
+         (joint-target (if same-joint
+                           (char-to-string middle-code)
+                         (unless (fboundp 'regexp-opt-charset)
+                           (require 'regexp-opt))
+                         (regexp-opt-charset (list middle-code right-code))))
+         (h-char (valign-box-char 'h charset))
          ;; UNICODE-CHARSET is used for overlay, CHARSET is used for
          ;; the physical table.
          (unicode-charset (alist-get 'unicode valign-box-charset-alist))
@@ -1106,26 +1362,39 @@ Assumes point before the first character."
          (umiddle (valign-box-char (nth 1 codeset) unicode-charset))
          (uright (valign-box-char (nth 2 codeset) unicode-charset))
          ;; Aka unicode horizontal.
-         (uh (valign-box-char 'h unicode-charset))
+         (uh-code (valign--box-char-code 'h unicode-charset))
          (eol (line-end-position))
-         (col-idx 0))
-    (valign--put-text-prop (point) (1+ (point)) 'display uleft)
-    (goto-char (1+ (point)))
-    (while (re-search-forward (rx-to-string `(or ,middle ,right)) eol t)
-      ;; Render joints.
-      (if (looking-at "\n")
-          (valign--put-text-prop (1- (point)) (point) 'display uright)
-        (valign--put-text-prop (1- (point)) (point) 'display umiddle))
-      ;; Render horizontal lines.
-      (save-excursion
-        (let ((p (1- (point)))
-              (width (nth col-idx column-width-list)))
-          (goto-char p)
-          (skip-chars-backward (valign-box-char 'h charset))
-          (valign--put-text-prop (point) p 'display
-                                 (make-string (/ width char-width)
-                                              (aref uh 0)))))
-      (cl-incf col-idx))))
+         (widths column-width-list))
+    (with-silent-modifications
+      (add-text-properties (point) (1+ (point))
+                           (list 'display uleft 'valign t))
+      (goto-char (1+ (point)))
+      (while (if same-joint
+                 (search-forward joint-target eol t)
+               (re-search-forward joint-target eol t))
+        (unless widths
+          (valign--signal-column-mismatch))
+        ;; Render joints.
+        (let ((is-right (or (= (point) eol)
+                            (save-excursion
+                              (skip-chars-forward " \t" eol)
+                              (= (point) eol)))))
+          (add-text-properties (1- (point)) (point)
+                               (list 'display (if is-right uright umiddle)
+                                     'valign t)))
+        ;; Render horizontal lines.
+        (save-excursion
+          (let ((p (1- (point)))
+                (width (car widths)))
+            (goto-char p)
+            (skip-chars-backward h-char)
+            (add-text-properties
+             (point) p
+             (list 'display (make-string (/ width char-width) uh-code)
+                   'valign t))))
+        (setq widths (cdr widths)))
+      (when widths
+        (valign--signal-column-mismatch)))))
 
 (defun valign--guess-charset ()
   "Return the charset used by the table at point.
