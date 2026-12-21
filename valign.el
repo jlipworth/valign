@@ -1508,13 +1508,19 @@ FLAG is the same as in ‘org-flag-region’."
                    #'valign--org-indent-advice)))
 
 (defun valign--maybe-clean-advice ()
-  "Remove advices if there is no buffer with valign-mode enabled.
-This runs in `kill-buffer-hook'."
-  (when (eq 1 (cl-count-if
-               (lambda (buf)
-                 (buffer-local-value 'valign-mode buf))
-               (buffer-list)))
-    (valign-remove-advice)))
+  "Remove advices if no other buffer has `valign-mode' enabled.
+This runs in `kill-buffer-hook' and when disabling `valign-mode'."
+  (let ((cur (current-buffer))
+        (bufs (buffer-list))
+        (found nil))
+    (while (and bufs (not found))
+      (let ((buf (car bufs)))
+        (when (and (not (eq buf cur))
+                   (buffer-local-value 'valign-mode buf))
+          (setq found t)))
+      (setq bufs (cdr bufs)))
+    (unless found
+      (valign-remove-advice))))
 
 ;; When a Org file starts out folded, valign won’t get a chance to
 ;; align everything at start up. Then when the section is expanded,
@@ -1545,6 +1551,9 @@ STATE is a symbol indicating the new visibility state."
   "Visually align the table at point."
   (interactive)
   (valign-table-maybe t))
+
+(defvar-local valign--cursor-sensor-enabled nil
+  "Non-nil if `valign-mode' enabled `cursor-sensor-mode' in this buffer.")
 
 ;;;###autoload
 (define-minor-mode valign-mode
@@ -1581,13 +1590,20 @@ STATE is a symbol indicating the new visibility state."
                         :after #'valign--org-indent-advice))
           (add-hook 'org-indent-mode-hook #'valign--buffer-advice 0 t)
           (add-hook 'kill-buffer-hook #'valign--maybe-clean-advice 0 t)
-          (if valign-fancy-bar (cursor-sensor-mode))
+          (when (and valign-fancy-bar
+                     (not (bound-and-true-p cursor-sensor-mode)))
+            (cursor-sensor-mode 1)
+            (setq valign--cursor-sensor-enabled t))
           (jit-lock-refontify))
       (remove-hook 'jit-lock-functions #'valign-region t)
       (remove-hook 'org-cycle-hook #'valign--org-cycle-refontify t)
+      (remove-hook 'org-indent-mode-hook #'valign--buffer-advice t)
       (remove-hook 'kill-buffer-hook #'valign--maybe-clean-advice t)
       (valign-reset-buffer)
-      (cursor-sensor-mode -1)
+      (when valign--cursor-sensor-enabled
+        (setq valign--cursor-sensor-enabled nil)
+        (when (bound-and-true-p cursor-sensor-mode)
+          (cursor-sensor-mode -1)))
       (valign--maybe-clean-advice))))
 
 (provide 'valign)
