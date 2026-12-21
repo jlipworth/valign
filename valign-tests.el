@@ -876,5 +876,71 @@ This checks measurement selection, not real GUI font geometry."
             (should-not valign--cursor-sensor-enabled))
         (valign-remove-advice)))))
 
+(ert-deftest valign-test-unicode-directory-tree-no-quadratic-or-fallback ()
+  (valign-test--with-mock-gui
+    (let ((align-attempts 0))
+      (cl-letf (((symbol-function 'valign-table-1)
+                 (lambda (&rest _) (cl-incf align-attempts)))
+                ((symbol-function 'valign--table-2)
+                 (lambda (&rest _) (cl-incf align-attempts))))
+        ;; 600 lines of `├── foo` (> valign-max-table-size) must trigger 0
+        ;; alignment attempts and 0 `valign-table-fallback` overlays.
+        (with-temp-buffer
+          (insert "# Directory Tree\n\n")
+          (dotimes (i 600)
+            (insert (format "├── file-%03d.el\n" i)))
+          (setq major-mode 'markdown-mode)
+          (valign-region (point-min) (point-max))
+          (should (= align-attempts 0))
+          (should-not (overlays-in (point-min) (point-max))))
+        ;; Starting directly on `├──` at point-min also skips alignment/fallback.
+        (with-temp-buffer
+          (dotimes (i 600)
+            (insert (format "├── file-%03d.el\n" i)))
+          (setq major-mode 'org-mode)
+          (valign-region (point-min) (point-max))
+          (should (= align-attempts 0))
+          (should-not (overlays-in (point-min) (point-max))))))))
+
+(ert-deftest valign-test-cursor-sensor-external-disable-clears-ownership ()
+  (valign-remove-advice)
+  (let ((valign-fancy-bar t))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t)))
+      (unwind-protect
+          (with-temp-buffer
+            (valign-mode 1)
+            (should valign--cursor-sensor-enabled)
+            (cursor-sensor-mode -1)
+            (should-not valign--cursor-sensor-enabled)
+            ;; Independently re-enabled by user; valign-mode -1 must keep it on.
+            (cursor-sensor-mode 1)
+            (should-not valign--cursor-sensor-enabled)
+            (valign-mode -1)
+            (should (bound-and-true-p cursor-sensor-mode)))
+        (valign-remove-advice)))))
+
+(ert-deftest valign-test-charset-cache-snapshot-isolates-string-mutation ()
+  (let* ((str-a (copy-sequence "\n+-++\n| ||\n+-++\n+-++"))
+         (str-b (copy-sequence str-a))
+         (valign-box-charset-alist (list (cons 'ascii str-a)))
+         (valign--charset-cache nil))
+    (valign--charset-cache-ensure)
+    ;; Rebind to equal copy B, then mutate original A in place.
+    (setq valign-box-charset-alist (list (cons 'ascii str-b)))
+    (aset str-a 1 ?X)
+    (with-temp-buffer
+      (insert "+---+---+\n| a | b |\n+---+---+\n")
+      (goto-char (point-min))
+      (should (equal (valign--guess-charset) str-b)))))
+
+(ert-deftest valign-test-jit-lock-indentation-only-chunk-skipped ()
+  (valign-test--with-mock-gui
+    (with-temp-buffer
+      (insert "   +-----+-----+\n   | a   | b   |\n   +-----+-----+\n")
+      (setq major-mode 'org-mode)
+      (valign-region 2 3)
+      ;; Opening corner is at pos 4, outside [2, 3), so nothing should align.
+      (should-not (get-text-property 4 'valign)))))
+
 (provide 'valign-tests)
 ;;; valign-tests.el ends here

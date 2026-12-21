@@ -190,24 +190,44 @@ Derived from `valign-box-charset-alist'."
   (if (and valign--charset-cache
            (equal (car valign--charset-cache) valign-box-charset-alist))
       (cdr valign--charset-cache)
-    (let ((rules nil)
+    (let ((snapshot (mapcar (lambda (elt)
+                              (cons (car elt)
+                                    (if (stringp (cdr elt))
+                                        (copy-sequence (cdr elt))
+                                      (cdr elt))))
+                            valign-box-charset-alist))
+          (rules nil)
+          (start-rules nil)
           (upper-left nil)
           (branches (list "|")))
-      (dolist (elt valign-box-charset-alist)
+      (dolist (elt snapshot)
         (let* ((charset (cdr elt))
                (c1 (valign--box-char-code 1 charset))
                (v (valign--box-char-code 'v charset))
-               (h (valign--box-char-code 'h charset)))
+               (h (valign--box-char-code 'h charset))
+               (c1-nexts (list (valign--box-char-code 2 charset)
+                               (valign--box-char-code 3 charset)
+                               h)))
           (push (cons c1 charset) upper-left)
+          (unless (eq c1 ?|)
+            (let ((cell (assq c1 start-rules)))
+              (if cell
+                  (let ((existing (cdr cell)))
+                    (dolist (c2 c1-nexts)
+                      (unless (memq c2 existing)
+                        (push c2 existing)))
+                    (setcdr cell existing))
+                (let ((uniq nil))
+                  (dolist (c2 c1-nexts)
+                    (unless (memq c2 uniq)
+                      (push c2 uniq)))
+                  (push (cons c1 uniq) start-rules)))))
           (unless (eq v ?|)
             (let ((cell (assq v rules)))
               (if cell
                   (setcdr cell t)
                 (push (cons v t) rules))))
-          (dolist (spec `((,c1
-                           ,(valign--box-char-code 2 charset)
-                           ,(valign--box-char-code 3 charset)
-                           ,h)
+          (dolist (spec `((,c1 ,@c1-nexts)
                           (,(valign--box-char-code 4 charset)
                            ,(valign--box-char-code 5 charset)
                            ,(valign--box-char-code 6 charset)
@@ -234,25 +254,17 @@ Derived from `valign-box-charset-alist'."
                           (push c2 existing)))
                       (setcdr cell existing))))))))))
       (setq rules (nreverse rules)
+            start-rules (nreverse start-rules)
             upper-left (nreverse upper-left))
-      (dolist (rule rules)
+      (dolist (rule start-rules)
         (let ((c1-re (regexp-quote (char-to-string (car rule))))
               (allowed (cdr rule)))
-          (push (if (eq allowed t)
-                    c1-re
-                  (unless (fboundp 'regexp-opt-charset)
-                    (require 'regexp-opt))
-                  (concat c1-re (regexp-opt-charset allowed)))
-                branches)))
+          (unless (fboundp 'regexp-opt-charset)
+            (require 'regexp-opt))
+          (push (concat c1-re (regexp-opt-charset allowed)) branches)))
       (let* ((table-re (concat "^[ \t]*\\("
                                (mapconcat #'identity (nreverse branches) "\\|")
                                "\\)"))
-             (snapshot (mapcar (lambda (elt)
-                                 (cons (car elt)
-                                       (if (stringp (cdr elt))
-                                           (copy-sequence (cdr elt))
-                                         (cdr elt))))
-                               valign-box-charset-alist))
              (entry (vector table-re rules upper-left)))
         (setq valign--charset-cache (cons snapshot entry))
         entry))))
@@ -1010,21 +1022,26 @@ at the end of the table."
               (setq table-end (save-excursion
                                 (valign--end-of-table)
                                 (point)))
-              (if (or (eq valign-max-table-size 0)
-                      (<= (- table-end table-beg) valign-max-table-size))
-                  (if charset
-                      (valign--table-2 table-beg table-end charset)
-                    (valign-table-1 table-beg table-end))
-                ;; Can't align the table, put fallback-face on.
-                (valign--clean-text-property table-beg table-end)
-                (valign--put-overlay table-beg table-end
-                                     'face 'valign-table-fallback))))
+              (when (or charset
+                        (save-excursion
+                          (skip-chars-forward " \t")
+                          (eq (char-after) ?|)))
+                (if (or (eq valign-max-table-size 0)
+                        (<= (- table-end table-beg) valign-max-table-size))
+                    (if charset
+                        (valign--table-2 table-beg table-end charset)
+                      (valign-table-1 table-beg table-end))
+                  ;; Can't align the table, put fallback-face on.
+                  (valign--clean-text-property table-beg table-end)
+                  (valign--put-overlay table-beg table-end
+                                       'face 'valign-table-fallback)))))
           (when go-to-end (goto-char table-end))))
 
     ((valign-parse-error error)
-     (valign--clean-text-property
-      (save-excursion (valign--beginning-of-table) (point))
-      (save-excursion (valign--end-of-table) (point)))
+     (let ((err-beg (save-excursion (valign--beginning-of-table) (point)))
+           (err-end (save-excursion (valign--end-of-table) (point))))
+       (valign--clean-text-property err-beg err-end)
+       (when go-to-end (goto-char err-end)))
      (when (and (eq (car err) 'valign-parse-error)
                 valign-signal-parse-error)
        (if debug-on-error
@@ -1320,9 +1337,12 @@ Force align if FORCE non-nil."
         (save-excursion
           (goto-char beg)
           (when (and (< (point) end)
-                     (not (bolp))
-                     (not (eolp))
-                     (valign--at-table-p))
+                     (valign--at-table-p)
+                     (< (save-excursion
+                          (beginning-of-line)
+                          (skip-chars-forward " \t")
+                          (point))
+                        end))
             (let ((pos (point)))
               (condition-case err
                   (valign-table-maybe nil t)
@@ -1450,6 +1470,11 @@ STATE is a symbol indicating the new visibility state."
 (defvar-local valign--cursor-sensor-enabled nil
   "Non-nil if `valign-mode' enabled `cursor-sensor-mode' in this buffer.")
 
+(defun valign--cursor-sensor-mode-hook ()
+  "Clear ownership when `cursor-sensor-mode' is disabled externally."
+  (unless (bound-and-true-p cursor-sensor-mode)
+    (setq valign--cursor-sensor-enabled nil)))
+
 ;;;###autoload
 (define-minor-mode valign-mode
   "Visually align Org tables."
@@ -1488,12 +1513,16 @@ STATE is a symbol indicating the new visibility state."
           (when (and valign-fancy-bar
                      (not (bound-and-true-p cursor-sensor-mode)))
             (cursor-sensor-mode 1)
-            (setq valign--cursor-sensor-enabled t))
+            (setq valign--cursor-sensor-enabled t)
+            (add-hook 'cursor-sensor-mode-hook
+                      #'valign--cursor-sensor-mode-hook 0 t))
           (jit-lock-refontify))
       (remove-hook 'jit-lock-functions #'valign-region t)
       (remove-hook 'org-cycle-hook #'valign--org-cycle-refontify t)
       (remove-hook 'org-indent-mode-hook #'valign--buffer-advice t)
       (remove-hook 'kill-buffer-hook #'valign--maybe-clean-advice t)
+      (remove-hook 'cursor-sensor-mode-hook
+                   #'valign--cursor-sensor-mode-hook t)
       (valign-reset-buffer)
       (when valign--cursor-sensor-enabled
         (setq valign--cursor-sensor-enabled nil)
