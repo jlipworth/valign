@@ -942,5 +942,32 @@ This checks measurement selection, not real GUI font geometry."
       ;; Opening corner is at pos 4, outside [2, 3), so nothing should align.
       (should-not (get-text-property 4 'valign)))))
 
+(ert-deftest valign-test-align-p-blocks ()
+  (dolist (props '((src-block t)
+                   (face org-block)
+                   (face (org-block))
+                   (face (font-lock-keyword-face org-block))
+                   (face (:inherit org-block))
+                   (face (:inherit (org-block)))
+                   (face (:inherit (fixed-pitch org-block)))
+                   (face (:background "#000" :inherit (foo org-block bar)))
+                   (face (font-lock-string-face (:inherit (fixed-pitch org-block))))))
+    (with-temp-buffer
+      (insert "| a | b |\n")
+      (add-text-properties (point-min) (point-max) props)
+      (goto-char (point-min))
+      (should-not (valign--align-p))))
+  (dolist (props '(nil
+                   (face org-table)
+                   (face (org-table fixed-pitch))
+                   (face (:inherit (fixed-pitch)))
+                   (face ("red" . "blue"))))
+    (with-temp-buffer
+      (insert "| a | b |\n")
+      (when props
+        (add-text-properties (point-min) (point-max) props))
+      (goto-char (point-min))
+      (should (valign--align-p)))))
+
 (provide 'valign-tests)
 ;;; valign-tests.el ends here

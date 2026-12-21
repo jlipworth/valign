@@ -767,14 +767,30 @@ Return a vector [COL-WIDTHS COL-ALIGNMENTS ROWS], where:
               (or (eq allowed t)
                   (and (memq (char-after (1+ (point))) allowed) t))))))))))
 
+(defun valign--face-has-org-block-p (face)
+  "Return non-nil if FACE specification references `org-block'."
+  (cond
+   ((eq face 'org-block) t)
+   ((not (consp face)) nil)
+   ((keywordp (car face))
+    (let ((inherit (plist-get face :inherit)))
+      (and inherit (valign--face-has-org-block-p inherit))))
+   (t
+    (let ((tail face)
+          found)
+      (while (and (consp tail) (not found))
+        (when (valign--face-has-org-block-p (car tail))
+          (setq found t))
+        (setq tail (cdr tail)))
+      found))))
+
 (defun valign--align-p ()
   "Return non-nil if we should align the table at point."
-  (let ((face (get-text-property (line-beginning-position) 'face)))
+  (let ((bol (line-beginning-position)))
     ;; Don’t align tables in org blocks.
-    (not (and (consp face)
-              (or (memq 'org-block face)
-                  (equal (plist-get face :inherit)
-                         '(org-block)))))))
+    (not (or (get-text-property bol 'src-block)
+             (valign--face-has-org-block-p
+              (get-text-property bol 'face))))))
 
 (defun valign--beginning-of-table ()
   "Go backward to the beginning of the table at point.
