@@ -1379,17 +1379,84 @@ Force align if FORCE non-nil."
     (cons 'jit-lock-bounds (cons beg (max end fontified-end)))))
 
 (defvar valign-mode)
+(defvar valign--unfinished (make-hash-table :test 'eq :weakness 'key)
+  "Map buffers to (TIMER . REGIONS), what `valign--realign-regions' left.")
+
 (defun valign--buffer-advice (&rest _)
   "Realign whole buffer."
   (when valign-mode
+    ;; Indirect buffers share a part of the alignment.  Don't let an
+    ;; earlier pass overwrite this one later.
+    (maphash (lambda (buffer unfinished)
+               (when (and (not (eq buffer (current-buffer)))
+                          (eq (or (buffer-base-buffer buffer) buffer)
+                              (or (buffer-base-buffer) (current-buffer))))
+                 (valign--realign-regions buffer (cdr unfinished) t)))
+             valign--unfinished)
     (valign-region)))
 
+(defun valign--realign-regions (buffer regions &optional all)
+  "Align tables in REGIONS of BUFFER, a list of (BEG . END) markers.
+Unless ALL is non-nil, stop after a moment or when there is input,
+and go on when Emacs is idle.  Also wait if no window shows BUFFER."
+  (let ((timer (car (gethash buffer valign--unfinished)))
+        (limit (time-add nil 0.05))
+        (idle (time-less-p 0.05 (or (current-idle-time) 0)))
+        (window (and (display-graphic-p)
+                     (buffer-live-p buffer)
+                     (get-buffer-window buffer (selected-frame)))))
+    (when timer (cancel-timer timer))
+    (when window
+      (with-selected-window window
+        (save-restriction
+          (widen)
+          (let (this-command last-command)
+            (while (and regions
+                        (or all (and idle
+                                     (not (input-pending-p))
+                                     (time-less-p nil limit))))
+              (let* ((region (car regions))
+                     (end (marker-position (cdr region)))
+                     (next (cddr (valign-region
+                                  (marker-position (car region))
+                                  (min end (+ (car region) 1000))))))
+                (if (< next end)
+                    (set-marker (car region) next)
+                  (pop regions))))))))
+    (if (not (and regions (buffer-live-p buffer)))
+        (remhash buffer valign--unfinished)
+      (setq timer (timer-create))
+      (timer-set-function timer #'valign--realign-regions
+                          (list buffer regions))
+      (if (and window idle (not (input-pending-p)))
+          ;; Only make a break for redisplay and other timers.
+          (progn
+            (timer-set-time timer (time-add nil 0.02))
+            (timer-activate timer))
+        (timer-set-idle-time timer 0.1)
+        ;; If Emacs has been idle for longer, wait for the next time.
+        (timer-activate-when-idle timer (not idle)))
+      (puthash buffer (cons timer regions) valign--unfinished))))
+
 (defvar org-indent-agentized-buffers)
-(defun valign--org-indent-advice (&rest _)
-  "Re-align after org-indent is done."
-  ;; See ‘org-indent-initialize-agent’.
-  (when (not org-indent-agentized-buffers)
-    (valign--buffer-advice)))
+(defun valign--org-indent-advice (buffer &rest _)
+  "Realign BUFFER after org-indent is done with it.
+This happens after opening a file.  Don't do it all at once, because
+that can block Emacs for seconds."
+  ;; See ‘org-indent-initialize-buffer’.
+  (when (and (buffer-local-value 'valign-mode buffer)
+             (not (memq buffer org-indent-agentized-buffers)))
+    (with-current-buffer buffer
+      (let* ((window (get-buffer-window nil (selected-frame)))
+             ;; Start with what is visible.
+             (start (max (point-min)
+                         (min (point-max)
+                              (if window (window-start window) 1)))))
+        (valign--realign-regions
+         buffer
+         (append (list (cons (copy-marker start) (point-max-marker))
+                       (cons (point-min-marker) (copy-marker start)))
+                 (cdr (gethash buffer valign--unfinished))))))))
 
 ;; When an org link is in an outline fold, it’s full length
 ;; is used, when the subtree is unveiled, org link only shows
@@ -1425,15 +1492,11 @@ FLAG is the same as in ‘org-flag-region’."
                 org-table-blank-field
                 markdown-cycle))
     (advice-remove fn #'valign--tab-advice))
-  (dolist (fn '(text-scale-increase
-                text-scale-decrease
-                org-toggle-inline-images))
-    (advice-remove fn #'valign--buffer-advice))
+  (advice-remove 'org-toggle-inline-images #'valign--buffer-advice)
   (dolist (fn '(org-flag-region outline-flag-region))
     (advice-remove fn #'valign--flag-region-advice))
-  (when (featurep 'org-indent)
-    (advice-remove 'org-indent-initialize-agent
-                   #'valign--org-indent-advice)))
+  (advice-remove 'org-indent-initialize-buffer
+                 #'valign--org-indent-advice))
 
 (defun valign--maybe-clean-advice ()
   "Remove advices if no other buffer has `valign-mode' enabled.
@@ -1515,16 +1578,15 @@ STATE is a symbol indicating the new visibility state."
                         org-table-blank-field
                         markdown-cycle))
             (advice-add fn :after #'valign--tab-advice))
-          (dolist (fn '(text-scale-increase
-                        text-scale-decrease
-                        org-toggle-inline-images))
-            (advice-add fn :after #'valign--buffer-advice))
+          (advice-add 'org-toggle-inline-images
+                      :after #'valign--buffer-advice)
           (dolist (fn '(org-flag-region outline-flag-region))
             (advice-add fn :after #'valign--flag-region-advice))
-          (when (featurep 'org-indent)
-            (advice-add 'org-indent-initialize-agent
-                        :after #'valign--org-indent-advice))
+          ;; This also works if org-indent isn't loaded yet.
+          (advice-add 'org-indent-initialize-buffer
+                      :after #'valign--org-indent-advice)
           (add-hook 'org-indent-mode-hook #'valign--buffer-advice 0 t)
+          (add-hook 'text-scale-mode-hook #'valign--buffer-advice 0 t)
           (add-hook 'kill-buffer-hook #'valign--maybe-clean-advice 0 t)
           (when (and valign-fancy-bar
                      (not (bound-and-true-p cursor-sensor-mode)))
@@ -1536,9 +1598,11 @@ STATE is a symbol indicating the new visibility state."
       (remove-hook 'jit-lock-functions #'valign-region t)
       (remove-hook 'org-cycle-hook #'valign--org-cycle-refontify t)
       (remove-hook 'org-indent-mode-hook #'valign--buffer-advice t)
+      (remove-hook 'text-scale-mode-hook #'valign--buffer-advice t)
       (remove-hook 'kill-buffer-hook #'valign--maybe-clean-advice t)
       (remove-hook 'cursor-sensor-mode-hook
                    #'valign--cursor-sensor-mode-hook t)
+      (valign--realign-regions (current-buffer) nil)
       (valign-reset-buffer)
       (when valign--cursor-sensor-enabled
         (setq valign--cursor-sensor-enabled nil)

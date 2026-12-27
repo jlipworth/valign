@@ -757,8 +757,6 @@ This checks measurement selection, not real GUI font geometry."
   '((org-cycle . valign--tab-advice)
     (org-table-blank-field . valign--tab-advice)
     (markdown-cycle . valign--tab-advice)
-    (text-scale-increase . valign--buffer-advice)
-    (text-scale-decrease . valign--buffer-advice)
     (org-toggle-inline-images . valign--buffer-advice)
     (org-flag-region . valign--flag-region-advice)
     (outline-flag-region . valign--flag-region-advice))
@@ -770,7 +768,7 @@ This checks measurement selection, not real GUI font geometry."
     (should (advice-member-p (cdr pair) (car pair))))
   (when include-org-indent
     (should (advice-member-p #'valign--org-indent-advice
-                             'org-indent-initialize-agent))))
+                             'org-indent-initialize-buffer))))
 
 (defun valign-test--should-have-no-advices (&optional include-org-indent)
   "Assert every global advice registered by `valign-mode' is removed."
@@ -778,7 +776,7 @@ This checks measurement selection, not real GUI font geometry."
     (should-not (advice-member-p (cdr pair) (car pair))))
   (when include-org-indent
     (should-not (advice-member-p #'valign--org-indent-advice
-                                 'org-indent-initialize-agent))))
+                                 'org-indent-initialize-buffer))))
 
 (ert-deftest valign-test-mode-disable-removes-advice-on-last-buffer ()
   (let ((orig-featurep (symbol-function 'featurep))
@@ -819,6 +817,137 @@ This checks measurement selection, not real GUI font geometry."
         (when (buffer-live-p buf1) (kill-buffer buf1))
         (when (buffer-live-p buf2) (kill-buffer buf2))
         (valign-remove-advice)))))
+
+;; Regression: only `text-scale-increase' and `text-scale-decrease'
+;; realigned.
+(ert-deftest valign-test-text-scale-set-realigns ()
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t)))
+    (unwind-protect
+        (with-temp-buffer
+          (valign-mode 1)
+          (let ((calls 0))
+            (cl-letf (((symbol-function 'valign-region)
+                       (lambda (&rest _) (setq calls (1+ calls)))))
+              (text-scale-set 2)
+              (should (= calls 1))
+              (text-scale-increase 1)
+              (should (= calls 2)))))
+      (valign-remove-advice))))
+
+;;; Realigning after org-indent
+
+(defvar valign-test--aligned nil
+  "Buffer and first line of each table aligned, the last one first.")
+
+(defmacro valign-test--after-org-indent (text &rest body)
+  "Evaluate BODY when org-indent has just finished a buffer with TEXT.
+The buffer `buffer' is in the selected window.  Pretend that the
+display is graphical and that aligning a table takes 60 ms."
+  (declare (indent 1))
+  `(let ((valign-fancy-bar nil)
+         (valign-test--aligned nil)
+         (buffer (generate-new-buffer "valign-test")))
+     (require 'org)
+     (when (featurep 'org-indent)
+       (unload-feature 'org-indent t))
+     (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+               ((symbol-function 'current-idle-time)
+                (lambda () (seconds-to-time 10)))
+               ((symbol-function 'valign-table-maybe)
+                (lambda (&rest _)
+                  (push (list (current-buffer)
+                              (buffer-substring-no-properties
+                               (line-beginning-position)
+                               (line-end-position)))
+                        valign-test--aligned)
+                  (sleep-for 0.06)
+                  (goto-char (line-end-position)))))
+       (unwind-protect
+           (save-window-excursion
+             (switch-to-buffer buffer)
+             (insert ,text)
+             (goto-char (point-min))
+             (org-mode)
+             ;; Before org-indent is loaded.
+             (valign-mode 1)
+             (org-indent-mode 1)
+             (setq valign-test--aligned nil)
+             ;; Another buffer may be current then.
+             (with-temp-buffer
+               (while org-indent-agentized-buffers
+                 (org-indent-initialize-agent)))
+             ,@body)
+         (when (buffer-live-p buffer)
+           (kill-buffer buffer))
+         (valign-remove-advice)))))
+
+(defun valign-test--timers ()
+  "Return valign's timers."
+  (cl-remove-if-not
+   (lambda (timer) (eq (timer--function timer) #'valign--realign-regions))
+   (append timer-list timer-idle-list)))
+
+(defun valign-test--idle ()
+  "Run valign's timers until they are done, at most 50 times."
+  (dotimes (_ 50)
+    (dolist (timer (valign-test--timers))
+      (apply (timer--function timer) (timer--args timer)))))
+
+(defconst valign-test--tables
+  (mapconcat (lambda (n) (format "| %d |\n%s" n (make-string 1500 ?\n)))
+             '(1 2 3) ""))
+
+(ert-deftest valign-test-org-indent-realigns-in-steps ()
+  (valign-test--after-org-indent valign-test--tables
+    (should (equal valign-test--aligned `((,buffer "| 1 |"))))
+    ;; Without a window, wait.
+    (switch-to-buffer "*scratch*")
+    (valign-test--idle)
+    (should (= 1 (length valign-test--aligned)))
+    (should (= 1 (length (valign-test--timers))))
+    ;; Text inserted meanwhile doesn't matter.
+    (with-current-buffer buffer
+      (goto-char (point-min))
+      (while (re-search-forward "^| [23]" nil t)
+        (save-excursion
+          (beginning-of-line)
+          (insert "text\n"))))
+    (switch-to-buffer buffer)
+    (valign-test--idle)
+    (should (equal (mapcar #'cadr valign-test--aligned)
+                   '("| 3 |" "| 2 |" "| 1 |")))
+    (should-not (valign-test--timers))))
+
+(ert-deftest valign-test-org-indent-stops-with-mode ()
+  (valign-test--after-org-indent valign-test--tables
+    (should (valign-test--timers))
+    (valign-mode -1)
+    (should-not (valign-test--timers))))
+
+(ert-deftest valign-test-org-indent-keeps-narrowing ()
+  (valign-test--after-org-indent valign-test--tables
+    (valign-test--idle)
+    (setq valign-test--aligned nil)
+    (narrow-to-region (point-min) 100)
+    (org-indent-initialize-buffer buffer nil)
+    (widen)
+    (valign-test--idle)
+    (should (equal (mapcar #'cadr valign-test--aligned) '("| 1 |")))))
+
+(ert-deftest valign-test-scale-after-unfinished-pass-of-clone ()
+  (valign-test--after-org-indent valign-test--tables
+    (let ((clone (make-indirect-buffer buffer "valign-clone" t)))
+      (unwind-protect
+          (progn
+            (split-window)
+            (switch-to-buffer clone)
+            (set-window-buffer (next-window) buffer)
+            (valign--buffer-advice)
+            (should-not (valign-test--timers))
+            (should (equal (mapcar #'car valign-test--aligned)
+                           (list clone clone clone
+                                 buffer buffer buffer))))
+        (kill-buffer clone)))))
 
 (ert-deftest valign-test-kill-buffer-advice-cleanup ()
   (valign-remove-advice)
