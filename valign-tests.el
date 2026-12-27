@@ -924,6 +924,15 @@ display is graphical and that aligning a table takes 60 ms."
     (valign-mode -1)
     (should-not (valign-test--timers))))
 
+(ert-deftest valign-test-org-indent-stops-after-changing-mode ()
+  "Reverting a buffer turns the mode off like this."
+  (valign-test--after-org-indent valign-test--tables
+    (fundamental-mode)
+    (setq valign-test--aligned nil)
+    (valign-test--idle)
+    (should-not valign-test--aligned)
+    (should-not (valign-test--timers))))
+
 (ert-deftest valign-test-org-indent-keeps-narrowing ()
   (valign-test--after-org-indent valign-test--tables
     (valign-test--idle)

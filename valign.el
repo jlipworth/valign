@@ -1406,6 +1406,10 @@ and go on when Emacs is idle.  Also wait if no window shows BUFFER."
                      (buffer-live-p buffer)
                      (get-buffer-window buffer (selected-frame)))))
     (when timer (cancel-timer timer))
+    ;; Reverting the buffer or changing its major mode turns this mode off.
+    (unless (and (buffer-live-p buffer)
+                 (buffer-local-value 'valign-mode buffer))
+      (setq regions nil))
     (when window
       (with-selected-window window
         (save-restriction
@@ -1423,7 +1427,7 @@ and go on when Emacs is idle.  Also wait if no window shows BUFFER."
                 (if (< next end)
                     (set-marker (car region) next)
                   (pop regions))))))))
-    (if (not (and regions (buffer-live-p buffer)))
+    (if (not regions)
         (remhash buffer valign--unfinished)
       (setq timer (timer-create))
       (timer-set-function timer #'valign--realign-regions
