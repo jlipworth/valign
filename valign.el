@@ -1478,11 +1478,12 @@ FLAG is the same as in ‘org-fold-core-region’."
           (save-restriction
             ;; Org also unfolds text outside of the narrowing.
             (widen)
-            (let ((table-re (aref (valign--charset-cache-ensure) 0))
-                  ;; Outline has a bug that passes 0 as a buffer position
-                  ;; to `org-flag-region', so we need to patch that up.
-                  (pos (max 1 beg))
-                  (end (progn (goto-char end) (line-end-position))))
+            (let* ((inhibit-field-text-motion t)
+                   (table-re (aref (valign--charset-cache-ensure) 0))
+                   ;; Outline has a bug that passes 0 as a buffer position
+                   ;; to `org-flag-region', so we need to patch that up.
+                   (pos (max 1 beg))
+                   (end (progn (goto-char end) (line-end-position))))
               ;; Skip what is marked already.  ‘org-occur’ unfolds the
               ;; same text for each match.
               (while (setq pos (text-property-not-all

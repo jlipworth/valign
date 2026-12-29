@@ -879,7 +879,10 @@ This checks measurement selection, not real GUI font geometry."
 (ert-deftest valign-test-unfold-region-bounds ()
   "Realign rows in regions that start or end anywhere."
   (dolist (text '("| 1 |\n| 2 |\ntext\n  | 3 |\n  | 4 |"
-                  "+---+\n| 2 |\ntext\n  +---+\n  | 4 |\n"))
+                  "+---+\n| 2 |\ntext\n  +---+\n  | 4 |\n"
+                  ;; Fields stop `beginning-of-line'.
+                  #("┌───┐\n│ 2 │\ntext\n  ┌───┐\n  │ 4 │\n"
+                    0 1 (field a) 19 20 (field b) 27 28 (field c))))
     (with-temp-buffer
       (insert text)
       (let ((valign-mode t))
@@ -892,7 +895,8 @@ This checks measurement selection, not real GUI font geometry."
             (should (= (match-beginning 0) 1))
             (goto-char (max 1 beg))
             (while (< (point) end)
-              (should (eq (not (valign--at-table-p))
+              (should (eq (not (let ((inhibit-field-text-motion t))
+                                 (valign--at-table-p)))
                           (get-text-property (point) 'fontified)))
               (forward-char))))))))
 
