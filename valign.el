@@ -1039,10 +1039,8 @@ at the end of the table."
                                 (valign--end-of-table)
                                 (point)))
               (cond
-               ((invisible-p table-beg)
-                ;; See ‘valign--flag-region-advice’.
-                (with-silent-modifications
-                  (put-text-property table-beg table-end 'valign-folded t)))
+               ;; See ‘valign--flag-region-advice’.
+               ((invisible-p table-beg))
                ((or charset
                     (save-excursion
                       (skip-chars-forward " \t")
@@ -1467,27 +1465,31 @@ that can block Emacs for seconds."
                        (cons (point-min-marker) (copy-marker start)))
                  (cdr (gethash buffer valign--unfinished))))))))
 
-;; Folded text can't be measured, so ‘valign-table-maybe’ only marks
-;; folded tables.  This function runs after text is folded or unfolded.
-;; When a marked table is shown, jit-lock will make valign align it.
+;; Folded text can't be measured.  Links in it are also longer than when
+;; they are shown.  This function runs after text is folded or unfolded.
+;; When a table is shown, jit-lock will make valign realign it.
 (defun valign--flag-region-advice (beg end flag &rest _)
-  "Valign hook, align folded tables between BEG and END when they are shown.
+  "Valign hook, realign tables between BEG and END when they are shown.
 FLAG is the same as in ‘org-fold-core-region’."
   (when (and valign-mode (not flag))
     (with-silent-modifications
-      (save-restriction
-        ;; Org also unfolds text outside of the narrowing.
-        (widen)
-        ;; Outline has a bug that passes 0 as a buffer position
-        ;; to `org-flag-region', so we need to patch that up.
-        (let ((pos (max 1 beg))
-              (end (min end (point-max))))
-          (while (setq pos (text-property-any pos end 'valign-folded t))
-            (let ((next (next-single-property-change
-                         pos 'valign-folded nil end)))
-              (put-text-property pos next 'fontified nil)
-              (remove-text-properties pos next '(valign-folded nil))
-              (setq pos next))))))))
+      (save-match-data
+        (save-excursion
+          (save-restriction
+            ;; Org also unfolds text outside of the narrowing.
+            (widen)
+            (let ((table-re (aref (valign--charset-cache-ensure) 0))
+                  (end (min end (point-max))))
+              ;; Outline has a bug that passes 0 as a buffer position
+              ;; to `org-flag-region', so we need to patch that up.
+              (goto-char (max 1 beg))
+              (while (and (< (point) end)
+                          (or (valign--at-table-p)
+                              (re-search-forward table-re end t)))
+                (let ((pos (line-beginning-position)))
+                  (valign--end-of-table)
+                  (put-text-property pos (point) 'fontified nil)
+                  (forward-line 1))))))))))
 
 (defun valign--tab-advice (&rest _)
   "Force realign after tab so user can force realign."

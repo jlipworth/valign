@@ -837,13 +837,13 @@ This checks measurement selection, not real GUI font geometry."
 
 ;; Regression: folded tables were measured, and stayed misaligned after
 ;; Org 9.6 and later, which don't call `org-flag-region', unfolded them.
-(ert-deftest valign-test-org-unfold-aligns-folded-tables ()
+(ert-deftest valign-test-unfold-realigns-tables ()
   (require 'org)
   (skip-unless (fboundp 'org-fold-core-region))
   (valign-test--with-mock-gui
     (unwind-protect
         (with-temp-buffer
-          (insert "* A\n| 1 |\n* B\n| 2 |\n")
+          (insert "* A\n| 1 |\n* B\ntext\n| 2 |\n| 3 |\n")
           (org-mode)
           (valign-mode 1)
           (dolist (unfold (list #'org-fold-show-all
@@ -867,13 +867,27 @@ This checks measurement selection, not real GUI font geometry."
             (funcall unfold)
             (should-not (org-invisible-p))
             (should-not (get-text-property (point) 'fontified))
+            (should-not (get-text-property (line-beginning-position 0)
+                                           'fontified))
+            ;; Only tables.
+            (should (get-text-property (line-beginning-position -1)
+                                       'fontified))
             (valign-region)
-            (should (valign-test--overlay-summary))
-            ;; Don't fontify again what was visible.
-            (put-text-property (point-min) (point-max) 'fontified t)
-            (org-fold-show-all)
-            (should (get-text-property (point) 'fontified))))
+            (should (valign-test--overlay-summary))))
       (valign-remove-advice))))
+
+;; Outline calls this with 0, or from the middle of a table.
+(ert-deftest valign-test-outline-unfold-realigns-rows ()
+  (with-temp-buffer
+    (insert "| 1 |\n| 2 |\ntext\n")
+    (let ((valign-mode t))
+      (dolist (case '((0 . 1) (6 . 7)))
+        (put-text-property (point-min) (point-max) 'fontified t)
+        (string-match "b" "ab")
+        (valign--flag-region-advice (car case) (point-max) nil)
+        (should (= (match-beginning 0) 1))
+        (should-not (get-text-property (cdr case) 'fontified))
+        (should (get-text-property 14 'fontified))))))
 
 ;;; Realigning after org-indent
 
