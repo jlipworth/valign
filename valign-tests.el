@@ -876,18 +876,41 @@ This checks measurement selection, not real GUI font geometry."
             (should (valign-test--overlay-summary))))
       (valign-remove-advice))))
 
-;; Outline calls this with 0, or from the middle of a table.
-(ert-deftest valign-test-outline-unfold-realigns-rows ()
+(ert-deftest valign-test-unfold-region-bounds ()
+  "Realign rows in regions that start or end anywhere."
+  (dolist (text '("| 1 |\n| 2 |\ntext\n  | 3 |\n  | 4 |"
+                  "+---+\n| 2 |\ntext\n  +---+\n  | 4 |\n"))
+    (with-temp-buffer
+      (insert text)
+      (let ((valign-mode t))
+        ;; Outline calls this with 0.
+        (dotimes (beg (point-max))
+          (dolist (end (number-sequence (max 1 beg) (point-max)))
+            (put-text-property (point-min) (point-max) 'fontified t)
+            (string-match "b" "ab")
+            (valign--flag-region-advice beg end nil)
+            (should (= (match-beginning 0) 1))
+            (goto-char (max 1 beg))
+            (while (< (point) end)
+              (should (eq (not (valign--at-table-p))
+                          (get-text-property (point) 'fontified)))
+              (forward-char))))))))
+
+(ert-deftest valign-test-unfold-again-is-cheap ()
+  "`org-occur' unfolds the same text for each match."
   (with-temp-buffer
-    (insert "| 1 |\n| 2 |\ntext\n")
-    (let ((valign-mode t))
-      (dolist (case '((0 . 1) (6 . 7)))
-        (put-text-property (point-min) (point-max) 'fontified t)
-        (string-match "b" "ab")
-        (valign--flag-region-advice (car case) (point-max) nil)
-        (should (= (match-beginning 0) 1))
-        (should-not (get-text-property (cdr case) 'fontified))
-        (should (get-text-property 14 'fontified))))))
+    (insert "text\n")
+    (dotimes (_ 100) (insert "| 1 |\n"))
+    (insert "text\n")
+    (put-text-property (point-min) (point-max) 'fontified t)
+    (let ((valign-mode t)
+          (orig (symbol-function 'valign--at-table-p))
+          (calls 0))
+      (valign--flag-region-advice (point-min) (point-max) nil)
+      (cl-letf (((symbol-function 'valign--at-table-p)
+                 (lambda () (setq calls (1+ calls)) (funcall orig))))
+        (valign--flag-region-advice (point-min) (point-max) nil))
+      (should (< calls 5)))))
 
 ;;; Realigning after org-indent
 

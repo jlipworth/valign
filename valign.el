@@ -1479,17 +1479,26 @@ FLAG is the same as in ‘org-fold-core-region’."
             ;; Org also unfolds text outside of the narrowing.
             (widen)
             (let ((table-re (aref (valign--charset-cache-ensure) 0))
-                  (end (min end (point-max))))
-              ;; Outline has a bug that passes 0 as a buffer position
-              ;; to `org-flag-region', so we need to patch that up.
-              (goto-char (max 1 beg))
-              (while (and (< (point) end)
-                          (or (valign--at-table-p)
-                              (re-search-forward table-re end t)))
-                (let ((pos (line-beginning-position)))
-                  (valign--end-of-table)
+                  ;; Outline has a bug that passes 0 as a buffer position
+                  ;; to `org-flag-region', so we need to patch that up.
+                  (pos (max 1 beg))
+                  (end (progn (goto-char end) (line-end-position))))
+              ;; Skip what is marked already.  ‘org-occur’ can unfold
+              ;; the same text many times before it is displayed.
+              (while (setq pos (text-property-not-all
+                                pos end 'fontified nil))
+                (goto-char pos)
+                (cond
+                 ((valign--at-table-p)
+                  (setq pos (line-beginning-position))
+                  (while (and (< (point) end)
+                              (valign--at-table-p)
+                              (zerop (forward-line 1))))
                   (put-text-property pos (point) 'fontified nil)
-                  (forward-line 1))))))))))
+                  (setq pos (min (point) end)))
+                 ((re-search-forward table-re end t)
+                  (setq pos (line-beginning-position)))
+                 (t (setq pos end)))))))))))
 
 (defun valign--tab-advice (&rest _)
   "Force realign after tab so user can force realign."
