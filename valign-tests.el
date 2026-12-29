@@ -759,6 +759,7 @@ This checks measurement selection, not real GUI font geometry."
     (markdown-cycle . valign--tab-advice)
     (org-toggle-inline-images . valign--buffer-advice)
     (org-flag-region . valign--flag-region-advice)
+    (org-fold-core-region . valign--flag-region-advice)
     (outline-flag-region . valign--flag-region-advice))
   "All unconditional global advices registered by `valign-mode'.")
 
@@ -832,6 +833,46 @@ This checks measurement selection, not real GUI font geometry."
               (should (= calls 1))
               (text-scale-increase 1)
               (should (= calls 2)))))
+      (valign-remove-advice))))
+
+;; Regression: folded tables were measured, and stayed misaligned after
+;; Org 9.6 and later, which don't call `org-flag-region', unfolded them.
+(ert-deftest valign-test-org-unfold-aligns-folded-tables ()
+  (require 'org)
+  (skip-unless (fboundp 'org-fold-core-region))
+  (valign-test--with-mock-gui
+    (unwind-protect
+        (with-temp-buffer
+          (insert "* A\n| 1 |\n* B\n| 2 |\n")
+          (org-mode)
+          (valign-mode 1)
+          (dolist (unfold (list #'org-fold-show-all
+                                #'org-fold-reveal
+                                ;; Text outside of the narrowing.
+                                (lambda ()
+                                  (save-restriction
+                                    (narrow-to-region 1 4)
+                                    (dolist (spec '(headline outline))
+                                      (org-fold-region
+                                       1 (1+ (buffer-size)) nil spec)))
+                                  (goto-char (point-max))
+                                  (forward-line -1))))
+            (valign--clean-text-property (point-min) (point-max))
+            (org-fold-hide-sublevels 1)
+            (valign-region)
+            (should-not (valign-test--overlay-summary))
+            (put-text-property (point-min) (point-max) 'fontified t)
+            (goto-char (point-max))
+            (forward-line -1)
+            (funcall unfold)
+            (should-not (org-invisible-p))
+            (should-not (get-text-property (point) 'fontified))
+            (valign-region)
+            (should (valign-test--overlay-summary))
+            ;; Don't fontify again what was visible.
+            (put-text-property (point-min) (point-max) 'fontified t)
+            (org-fold-show-all)
+            (should (get-text-property (point) 'fontified))))
       (valign-remove-advice))))
 
 ;;; Realigning after org-indent

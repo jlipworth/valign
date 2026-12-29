@@ -1038,10 +1038,15 @@ at the end of the table."
               (setq table-end (save-excursion
                                 (valign--end-of-table)
                                 (point)))
-              (when (or charset
-                        (save-excursion
-                          (skip-chars-forward " \t")
-                          (eq (char-after) ?|)))
+              (cond
+               ((invisible-p table-beg)
+                ;; See ‘valign--flag-region-advice’.
+                (with-silent-modifications
+                  (put-text-property table-beg table-end 'valign-folded t)))
+               ((or charset
+                    (save-excursion
+                      (skip-chars-forward " \t")
+                      (eq (char-after) ?|)))
                 (if (or (eq valign-max-table-size 0)
                         (<= (- table-end table-beg) valign-max-table-size))
                     (if charset
@@ -1050,7 +1055,7 @@ at the end of the table."
                   ;; Can't align the table, put fallback-face on.
                   (valign--clean-text-property table-beg table-end)
                   (valign--put-overlay table-beg table-end
-                                       'face 'valign-table-fallback)))))
+                                       'face 'valign-table-fallback))))))
           (when go-to-end (goto-char table-end))))
 
     ((valign-parse-error error)
@@ -1462,19 +1467,27 @@ that can block Emacs for seconds."
                        (cons (point-min-marker) (copy-marker start)))
                  (cdr (gethash buffer valign--unfinished))))))))
 
-;; When an org link is in an outline fold, it’s full length
-;; is used, when the subtree is unveiled, org link only shows
-;; part of it’s text, so we need to re-align.  This function
-;; runs after the region is flagged. When the text
-;; is shown, jit-lock will make valign realign the text.
-(defun valign--flag-region-advice (beg end flag &optional _)
-  "Valign hook, realign table between BEG and END.
-FLAG is the same as in ‘org-flag-region’."
+;; Folded text can't be measured, so ‘valign-table-maybe’ only marks
+;; folded tables.  This function runs after text is folded or unfolded.
+;; When a marked table is shown, jit-lock will make valign align it.
+(defun valign--flag-region-advice (beg end flag &rest _)
+  "Valign hook, align folded tables between BEG and END when they are shown.
+FLAG is the same as in ‘org-fold-core-region’."
   (when (and valign-mode (not flag))
     (with-silent-modifications
-      ;; Outline has a bug that passes 0 as a buffer position
-      ;; to `org-flag-region', so we need to patch that up.
-      (put-text-property (max 1 beg) end 'fontified nil))))
+      (save-restriction
+        ;; Org also unfolds text outside of the narrowing.
+        (widen)
+        ;; Outline has a bug that passes 0 as a buffer position
+        ;; to `org-flag-region', so we need to patch that up.
+        (let ((pos (max 1 beg))
+              (end (min end (point-max))))
+          (while (setq pos (text-property-any pos end 'valign-folded t))
+            (let ((next (next-single-property-change
+                         pos 'valign-folded nil end)))
+              (put-text-property pos next 'fontified nil)
+              (remove-text-properties pos next '(valign-folded nil))
+              (setq pos next))))))))
 
 (defun valign--tab-advice (&rest _)
   "Force realign after tab so user can force realign."
@@ -1497,7 +1510,7 @@ FLAG is the same as in ‘org-flag-region’."
                 markdown-cycle))
     (advice-remove fn #'valign--tab-advice))
   (advice-remove 'org-toggle-inline-images #'valign--buffer-advice)
-  (dolist (fn '(org-flag-region outline-flag-region))
+  (dolist (fn '(org-fold-core-region org-flag-region outline-flag-region))
     (advice-remove fn #'valign--flag-region-advice))
   (advice-remove 'org-indent-initialize-buffer
                  #'valign--org-indent-advice))
@@ -1584,7 +1597,7 @@ STATE is a symbol indicating the new visibility state."
             (advice-add fn :after #'valign--tab-advice))
           (advice-add 'org-toggle-inline-images
                       :after #'valign--buffer-advice)
-          (dolist (fn '(org-flag-region outline-flag-region))
+          (dolist (fn '(org-fold-core-region org-flag-region outline-flag-region))
             (advice-add fn :after #'valign--flag-region-advice))
           ;; This also works if org-indent isn't loaded yet.
           (advice-add 'org-indent-initialize-buffer
