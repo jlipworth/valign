@@ -887,7 +887,6 @@ This checks measurement selection, not real GUI font geometry."
         (dotimes (beg (point-max))
           (dolist (end (number-sequence (max 1 beg) (point-max)))
             (put-text-property (point-min) (point-max) 'fontified t)
-            (setq valign--unfolded nil)
             (string-match "b" "ab")
             (valign--flag-region-advice beg end nil)
             (should (= (match-beginning 0) 1))
@@ -898,34 +897,46 @@ This checks measurement selection, not real GUI font geometry."
               (forward-char))))))))
 
 (ert-deftest valign-test-unfold-again-is-cheap ()
-  "`org-occur' unfolds the same text for each match."
+  "`org-occur' unfolds the same table for each match."
   (with-temp-buffer
-    (dotimes (_ 100) (insert "text\n| 1 |\n| 2 |\n"))
+    (insert "text\n")
+    (dotimes (_ 100) (insert "| 1 |\n"))
+    (put-text-property (point-min) (point-max) 'fontified t)
     (let ((valign-mode t)
           (orig (symbol-function 'valign--at-table-p))
           (calls 0))
-      (cl-flet ((unfold (beg end)
-                  (setq calls 0)
-                  (valign--flag-region-advice beg end nil)
-                  calls))
-        (cl-letf (((symbol-function 'valign--at-table-p)
-                   (lambda () (setq calls (1+ calls)) (funcall orig))))
-          (put-text-property (point-min) (point-max) 'fontified t)
-          (should (> (unfold (point-min) (point-max)) 100))
-          (should (= (unfold (point-min) (point-max)) 0))
-          (should (= (unfold 10 20) 0))
-          (let ((end (point-max-marker)))
-            (setq valign--unfolded nil)
-            (unfold (point-min) end)
-            (set-marker end nil)
-            (should (= (unfold 10 20) 0)))
-          ;; But not after an edit or fontification.
-          (goto-char (point-max))
-          (insert "| 3 |\n")
-          (should (> (unfold (point-min) (point-max)) 0))
-          (put-text-property (point-min) (point-max) 'fontified t)
-          (valign-region)
-          (should (> (unfold (point-min) (point-max)) 100)))))))
+      (valign--flag-region-advice (point-min) (point-max) nil)
+      (cl-letf (((symbol-function 'valign--at-table-p)
+                 (lambda () (setq calls (1+ calls)) (funcall orig))))
+        (valign--flag-region-advice (point-min) (point-max) nil))
+      (should (< calls 5)))))
+
+(ert-deftest valign-test-unfold-after-fontification-elsewhere ()
+  "An indirect buffer without the mode shares the text properties."
+  (with-temp-buffer
+    (insert "text\n| 1 |\n")
+    (let ((clone (make-indirect-buffer (current-buffer) " *valign-clone*")))
+      (unwind-protect
+          (let ((valign-mode t))
+            (dotimes (_ 2)
+              (with-current-buffer clone
+                (with-silent-modifications
+                  (put-text-property (point-min) (point-max) 'fontified t)))
+              (valign--flag-region-advice (point-min) (point-max) nil)
+              (should-not (get-text-property 6 'fontified))))
+        (kill-buffer clone)))))
+
+(ert-deftest valign-test-unfold-again-after-interruption ()
+  (with-temp-buffer
+    (insert "text\n| 1 |\n")
+    (put-text-property (point-min) (point-max) 'fontified t)
+    (let ((valign-mode t))
+      (cl-letf (((symbol-function 'valign--at-table-p)
+                 (lambda () (throw 'interrupted nil))))
+        (catch 'interrupted
+          (valign--flag-region-advice (point-min) (point-max) nil)))
+      (valign--flag-region-advice (point-min) (point-max) nil)
+      (should-not (get-text-property 6 'fontified)))))
 
 ;; Regression: this looped forever.
 (ert-deftest valign-test-unfold-custom-letter-corner ()

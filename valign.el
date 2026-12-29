@@ -1337,10 +1337,6 @@ Assumes point at the beginning of the table."
 
 ;;; Mode intergration
 
-(defvar valign--unfolded nil
-  "What ‘valign--flag-region-advice’ did last, (BUFFER TICK BEG END).
-Nil if any text was fontified since.")
-
 (defun valign-region (&optional beg end)
   "Align tables between BEG and END.
 Supposed to be called from jit-lock.
@@ -1348,7 +1344,6 @@ Force align if FORCE non-nil."
   ;; Text sized can differ between frames, only use current frame.
   ;; We only align when this buffer is in a live window, because we
   ;; need ‘window-text-pixel-size’ to calculate text size.
-  (setq valign--unfolded nil)
   (let* ((beg (or beg (point-min)))
          (end (or end (point-max)))
          (fontified-end end))
@@ -1476,17 +1471,7 @@ that can block Emacs for seconds."
 (defun valign--flag-region-advice (beg end flag &rest _)
   "Valign hook, realign tables between BEG and END when they are shown.
 FLAG is the same as in ‘org-fold-core-region’."
-  (when (and valign-mode (not flag)
-             ;; ‘org-occur’ unfolds the same text for each match.
-             (not (and (eq (nth 0 valign--unfolded) (current-buffer))
-                       (eql (nth 1 valign--unfolded)
-                            (buffer-chars-modified-tick))
-                       (<= (nth 2 valign--unfolded) beg)
-                       (<= end (nth 3 valign--unfolded)))))
-    (setq valign--unfolded
-          ;; Numbers, because these can be markers.
-          (list (current-buffer) (buffer-chars-modified-tick)
-                (+ beg 0) (+ end 0)))
+  (when (and valign-mode (not flag))
     (with-silent-modifications
       (save-match-data
         (save-excursion
@@ -1498,7 +1483,8 @@ FLAG is the same as in ‘org-fold-core-region’."
                   ;; to `org-flag-region', so we need to patch that up.
                   (pos (max 1 beg))
                   (end (progn (goto-char end) (line-end-position))))
-              ;; Skip what is marked already.
+              ;; Skip what is marked already.  ‘org-occur’ unfolds the
+              ;; same text for each match.
               (while (setq pos (text-property-not-all
                                 pos end 'fontified nil))
                 (goto-char pos)
